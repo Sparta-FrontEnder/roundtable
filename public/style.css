@@ -242,3 +242,13 @@ dialog { padding: 0; border: 0; background: none; max-width: 94vw; max-height: 9
   .bar { padding: 8px 14px; } .bar [data-name] { width: 100%; } .stage, .stage[data-side=left] { flex-direction: column; } .run textarea { min-height: 44px; } .grip, [data-do=side] { display: none; } aside.drawer { width: auto; height: 60%; border-top: 1px solid var(--line); } .palette { bottom: 8px; flex-wrap: nowrap; overflow-x: auto; justify-content: flex-start; } .palette > * { flex: none; } .palette .hint { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* Language controls and longer English labels */
+#language { flex: none; padding: 5px 30px 5px 12px; font-size: 13px; color: var(--soft); }
+:lang(en) .empty h2 { text-wrap: balance; }
+html:lang(en) .fresh #options { gap: 12px 24px; }
+html:lang(en) .bar { flex-wrap: wrap; }
+@media (max-width: 720px) {
+  #language { margin-left: auto; }
+  html:lang(en) .foot { flex-wrap: wrap; }
+}

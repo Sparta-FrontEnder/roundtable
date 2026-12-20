@@ -1,3 +1,4 @@
+import { tr, english, statusText } from './i18n.js'
 // 流程画布：拖 AI 到任务上，从一个任务拉线到另一个，后面的就等前面的做完。
 import { drag as track, dragChip } from './drag.js'
 import { esc } from './markdown.js'
@@ -12,24 +13,24 @@ export function createEditor(root, deps) {
 
   root.innerHTML = `
     <div class="bar">
-      <input data-name aria-label="流程名称" maxlength="60">
-      <select data-flows aria-label="换一个流程"></select><button type="button" data-newflow>新建流程</button>
+      <input data-name aria-label="${tr('流程名称')}" maxlength="60">
+      <select data-flows aria-label="${tr('换一个流程')}"></select><button type="button" data-newflow>${tr('新建流程')}</button>
       <span class="hint" data-saved></span>
-      <button type="button" data-do="undo">撤销</button>
-      <button type="button" data-do="fit">看全部</button>
+      <button type="button" data-do="undo">${tr('撤销')}</button>
+      <button type="button" data-do="fit">${tr('看全部')}</button>
       <button type="button" data-do="delete"></button>
-      <button type="button" class="primary" data-do="unhide">打开对话框</button>
+      <button type="button" class="primary" data-do="unhide">${tr('打开对话框')}</button>
     </div>
     <div class="stage">
       <div class="canvas"><div class="layer"><svg class="wires"><defs><marker id="arrow" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="15" markerHeight="15" markerUnits="userSpaceOnUse" orient="auto"><path d="M1,1 L11,6 L1,11 Z"></path></marker></defs><g></g><path class="draft"></path></svg><div class="cuts"></div><div class="nodes"></div></div>
-        <p class="blank hint">从下面拖一个 AI 上来，写好任务简介。<br>再从任务右边的圆点拉线到另一个任务，后面的就会等前面的做完。</p>
-      <div class="palette"><span class="hint">拖到画布上</span><span data-chips></span><button type="button" class="chip" data-chip="">空白任务</button>
-      <div class="seat" data-seat><span>监工</span><i class="dot"></i><select data-supervisor aria-label="监工"></select><span data-seat-tune></span><span class="hint" data-watch></span><button type="button" data-do="watch">看监工</button></div></div></div>
-      <div class="grip" role="separator" aria-orientation="vertical" aria-label="拖动调整对话框宽度" tabindex="0"></div>
+        <p class="blank hint">${tr('从下面拖一个 AI 上来，写好任务简介。')}<br>${tr('再从任务右边的圆点拉线到另一个任务，后面的就会等前面的做完。')}</p>
+      <div class="palette"><span class="hint">${tr('拖到画布上')}</span><span data-chips></span><button type="button" class="chip" data-chip="">${tr('空白任务')}</button>
+      <div class="seat" data-seat><span>${tr('监工')}</span><i class="dot"></i><select data-supervisor aria-label="${tr('监工')}"></select><span data-seat-tune></span><span class="hint" data-watch></span><button type="button" data-do="watch">${tr('看监工')}</button></div></div></div>
+      <div class="grip" role="separator" aria-orientation="vertical" aria-label="${tr('拖动调整对话框宽度')}" tabindex="0"></div>
       <aside class="drawer">
-        <div class="drawer-bar"><b data-title></b><button type="button" data-do="back">返回</button><button type="button" data-do="side"></button><button type="button" data-do="hide">收起</button></div>
+        <div class="drawer-bar"><b data-title></b><button type="button" data-do="back">${tr('返回')}</button><button type="button" data-do="side"></button><button type="button" data-do="hide">${tr('收起')}</button></div>
         <div class="feed" data-result></div>
-        <form class="run" data-drop="run" data-drop-main><p class="notice" role="alert"></p><div data-run-tray></div><textarea rows="3" aria-label="这次的整体需求" data-attach="run"></textarea><div class="foot"><span data-run-pick></span><button class="primary" data-run>运行</button></div></form>
+        <form class="run" data-drop="run" data-drop-main><p class="notice" role="alert"></p><div data-run-tray></div><textarea rows="3" aria-label="${tr('这次的整体需求')}" data-attach="run"></textarea><div class="foot"><span data-run-pick></span><button class="primary" data-run>${tr('运行')}</button></div></form>
       </aside>
     </div>`
   const q = s => root.querySelector(s)
@@ -46,7 +47,7 @@ export function createEditor(root, deps) {
     stage.style.setProperty('--panel-w', `${w}px`)
     stage.dataset.side = panel.side
     stage.classList.toggle('closed', panel.closed)
-    q('[data-do=side]').textContent = panel.side === 'right' ? '放到左边' : '放到右边'
+    q('[data-do=side]').textContent = panel.side === 'right' ? tr('放到左边') : tr('放到右边')
     q('[data-do=unhide]').hidden = !panel.closed
     grip.setAttribute('aria-valuemin', MIN); grip.setAttribute('aria-valuemax', max); grip.setAttribute('aria-valuenow', w)
     return w
@@ -75,7 +76,7 @@ export function createEditor(root, deps) {
     if (now !== snapshot) {
       undo.push(snapshot); if (undo.length > 100) undo.shift()
       snapshot = now; dirty = true
-      q('[data-saved]').textContent = '正在保存'
+      q('[data-saved]').textContent = tr('正在保存')
       clearTimeout(saveTimer)
       saveTimer = setTimeout(() => save().catch(err => deps.notice(err.message)), 500)
     }
@@ -89,13 +90,13 @@ export function createEditor(root, deps) {
     const target = flow, body = data(), text = JSON.stringify(body)
     saving = saving.catch(() => {}).then(() => deps.api(`/api/flows/${target.id}`, JSON.parse(text))).then(saved => {
       deps.onChange({ ...target, ...saved })
-      if (target === flow && !dirty) { if (flow.builtin) flow.edited = true; q('[data-saved]').textContent = '已保存'; drawDelete() }
-    }, err => { if (target === flow) { dirty = true; q('[data-saved]').textContent = '没有保存' } throw err })
+      if (target === flow && !dirty) { if (flow.builtin) flow.edited = true; q('[data-saved]').textContent = tr('已保存'); drawDelete() }
+    }, err => { if (target === flow) { dirty = true; q('[data-saved]').textContent = tr('没有保存') } throw err })
     return saving
   }
   function drawDelete() {
     const b = q('[data-do=delete]')
-    b.textContent = flow.builtin ? '还原' : '删除流程'
+    b.textContent = flow.builtin ? tr('还原') : tr('删除流程')
     b.hidden = flow.builtin && !flow.edited
   }
 
@@ -109,23 +110,23 @@ export function createEditor(root, deps) {
     q('.wires g').innerHTML = flow.edges.map(e => `<path d="${path(outOf(byId(e.from)), tip(into(byId(e.to))))}"></path>`).join('')
     cuts.innerHTML = flow.edges.map((e, i) => {
       const a = outOf(byId(e.from)), b = into(byId(e.to))
-      return `<button type="button" class="cut" data-cut="${i}" style="left:${(a.x + b.x) / 2}px;top:${(a.y + b.y) / 2}px" aria-label="删除「${esc(byId(e.from).title)}」到「${esc(byId(e.to).title)}」的连线">×</button>`
+      return `<button type="button" class="cut" data-cut="${i}" style="left:${(a.x + b.x) / 2}px;top:${(a.y + b.y) / 2}px" aria-label="${tr('删除「')}${esc(byId(e.from).title)}${tr('」到「')}${esc(byId(e.to).title)}${tr('」的连线')}">×</button>`
     }).join('')
   }
   function nodeHtml(n) {
     const p = n.provider && deps.provider(n.provider), caps = p?.capabilities ?? {}
-    return `<button type="button" class="port in" tabindex="-1" aria-hidden="true"></button><button type="button" class="port out" aria-label="从这里拉线到下一个任务"></button>
-      <div class="head"><input data-f="title" value="${esc(n.title)}" placeholder="任务名称" aria-label="任务名称，按回车改名" title="双击改名，按住可以拖动" maxlength="60" readonly><button type="button" class="x" data-remove aria-label="删除任务">×</button></div>
-      <div class="slot ${p ? '' : 'none'}">${p ? `<i class="dot ${esc(p.id)}"></i>` : ''}<select data-f="provider" aria-label="谁来做"><option value="">把 AI 拖到这里</option>${deps.getProviders().map(a => `<option value="${esc(a.id)}" ${a.id === n.provider ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>${p ? deps.tuner(p.id, n) : ''}</div>
-      <textarea data-f="prompt" rows="4" placeholder="任务简介：要做什么，做成什么样" aria-label="任务简介">${esc(n.prompt)}</textarea>
-      <label><input type="checkbox" data-f="confirm" ${n.confirm ? 'checked' : ''}>做完等我确认</label>
-      ${caps.imageOutput || n.image ? `<label><input type="checkbox" data-f="image" ${n.image ? 'checked' : ''}>要画一张图</label>` : ''}
-      ${p ? `<label><input type="checkbox" data-f="write" ${n.write ? 'checked' : ''}>可以改项目文件</label>${caps.browser || n.browser ? `<label><input type="checkbox" data-f="browser" ${n.browser ? 'checked' : ''}>可以用 Chrome（每次先问你）</label>` : ''}${deps.mcpPicker(n.provider, n.mcpServers)}` : ''}
+    return `<button type="button" class="port in" tabindex="-1" aria-hidden="true"></button><button type="button" class="port out" aria-label="${tr('从这里拉线到下一个任务')}"></button>
+      <div class="head"><input data-f="title" value="${esc(n.title)}" placeholder="${tr('任务名称')}" aria-label="${tr('任务名称，按回车改名')}" title="${tr('双击改名，按住可以拖动')}" maxlength="60" readonly><button type="button" class="x" data-remove aria-label="${tr('删除任务')}">×</button></div>
+      <div class="slot ${p ? '' : 'none'}">${p ? `<i class="dot ${esc(p.id)}"></i>` : ''}<select data-f="provider" aria-label="${tr('谁来做')}"><option value="">${tr('把 AI 拖到这里')}</option>${deps.getProviders().map(a => `<option value="${esc(a.id)}" ${a.id === n.provider ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select>${p ? deps.tuner(p.id, n) : ''}</div>
+      <textarea data-f="prompt" rows="4" placeholder="${tr('任务简介：要做什么，做成什么样')}" aria-label="${tr('任务简介')}">${esc(n.prompt)}</textarea>
+      <label><input type="checkbox" data-f="confirm" ${n.confirm ? 'checked' : ''}>${tr('做完等我确认')}</label>
+      ${caps.imageOutput || n.image ? `<label><input type="checkbox" data-f="image" ${n.image ? 'checked' : ''}>${tr('要画一张图')}</label>` : ''}
+      ${p ? `<label><input type="checkbox" data-f="write" ${n.write ? 'checked' : ''}>${tr('可以改项目文件')}</label>${caps.browser || n.browser ? `<label><input type="checkbox" data-f="browser" ${n.browser ? 'checked' : ''}>${tr('可以用 Chrome（每次先问你）')}</label>` : ''}${deps.mcpPicker(n.provider, n.mcpServers)}` : ''}
       <div class="live"></div>`
   }
   function drawSeat() {
     const id = flow.supervisor ?? ''
-    q('[data-supervisor]').innerHTML = `<option value="">把 AI 拖到这里</option>${deps.getProviders().map(a => `<option value="${esc(a.id)}" ${a.id === id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}`
+    q('[data-supervisor]').innerHTML = `<option value="">${tr('把 AI 拖到这里')}</option>${deps.getProviders().map(a => `<option value="${esc(a.id)}" ${a.id === id ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}`
     q('[data-seat] .dot').className = `dot ${id}`
     q('[data-seat] .dot').hidden = !id
     q('[data-seat-tune]').innerHTML = id ? deps.tuner(id, flow.supervisorTune) : ''
@@ -188,9 +189,9 @@ export function createEditor(root, deps) {
       el.dataset.status = s?.asks?.length ? 'waiting' : s?.status ?? ''
       el.classList.toggle('selected', selected === el.dataset.node)
       const box = el.querySelector('.live')
-      const peek = s?.status === 'error' ? s.error : s?.text
+      const peek = s?.status === 'error' ? statusText(s.error) : s?.text
       const html = !s ? '' : `<div class="top"><div class="who ${s.status}">${deps.status(s)}</div>${
-        s.text || s.error || s.history || s.asks?.length || s.trace?.length ? `<button type="button" data-show>${s.asks?.length ? '查看请求' : s.status === 'waiting' ? '查看并确认' : s.status === 'running' ? '看过程' : '看结果'}</button>` : ''}</div>${
+        s.text || s.error || s.history || s.asks?.length || s.trace?.length ? `<button type="button" data-show>${s.asks?.length ? tr('查看请求') : s.status === 'waiting' ? tr('查看并确认') : s.status === 'running' ? tr('看过程') : tr('看结果')}</button>` : ''}</div>${
         s.files?.length ? deps.thumbs(s.files) : peek ? `<p class="peek ${s.status === 'error' ? 'error' : ''}">${esc(peek.replace(/[*#`>|]/g, '').replace(/\s+/g, ' ').slice(0, 80))}</p>` : ''}`
       if (box._html !== html) { box._html = html; box.innerHTML = html }
     }
@@ -199,21 +200,21 @@ export function createEditor(root, deps) {
     ;[...q('.wires g').children].forEach((p, i) => p.classList.toggle('flowing', at(flow.edges[i]?.to) === 'running'))
     const busy = t?.status === 'running'
     const b = q('[data-run]')
-    b.textContent = busy ? '停止' : t && ['error', 'cancelled'].includes(t.status) ? '重新运行' : flow.supervisor ? '先和监工梳理' : '运行'
+    b.textContent = busy ? tr('停止') : t && ['error', 'cancelled'].includes(t.status) ? tr('重新运行') : flow.supervisor ? tr('先和监工梳理') : tr('运行')
     b.classList.toggle('primary', !busy)
     const watching = t?.brief || t?.report || t?.supervisor
     q('[data-do=watch]').hidden = !watching
     const checking = t?.steps.filter(s => s.status === 'running' && s.progress?.startsWith('监工'))
-    q('[data-watch]').textContent = !watching ? (flow.supervisor ? '先梳理需求，再检查每个任务' : '可不选')
-      : t.phase === 'brief' ? (t.status === 'waiting' ? '等你确认需求' : t.status === 'running' ? '正在梳理需求' : '')
-      : checking.length ? `正在检查「${checking.map(s => s.title).join('」「')}」` : t.report?.status === 'running' ? '正在写总结' : ''
+    q('[data-watch]').textContent = !watching ? (flow.supervisor ? tr('先梳理需求，再检查每个任务') : tr('可不选'))
+      : t.phase === 'brief' ? (t.status === 'waiting' ? tr('等你确认需求') : t.status === 'running' ? tr('正在梳理需求') : '')
+      : checking.length ? `${tr('正在检查「')}${checking.map(s => s.title).join(english ? '”, “' : '」「')}${english ? '”' : '」'}` : t.report?.status === 'running' ? tr('正在写总结') : ''
     const s = t?.steps.find(s => s.id === selected)
-    q('[data-title]').textContent = s ? s.title : flow.supervisor || watching ? '和监工的对话' : '这次要做什么'
+    q('[data-title]').textContent = s ? s.title : flow.supervisor || watching ? tr('和监工的对话') : tr('这次要做什么')
     q('[data-do=back]').hidden = !s
     drawer.dataset.turn = t?.id ?? ''
     const html = s ? deps.renderStep(t, s)
       : watching ? `<p class="mine">${esc(t.text)}</p>${deps.chips(t.files)}${deps.renderSupervisor(t)}`
-      : `<p class="hint">${flow.supervisor ? '在下面说说你想做什么。监工会先和你梳理清楚，你同意后才开始。' : '在下面写这次的整体需求，然后运行。点任务上的「看结果」，内容会显示在这里。'}</p>`
+      : `<p class="hint">${flow.supervisor ? tr('在下面说说你想做什么。监工会先和你梳理清楚，你同意后才开始。') : tr('在下面写这次的整体需求，然后运行。点任务上的「看结果」，内容会显示在这里。')}</p>`
     if (result._html !== html) { result._html = html; deps.replace(result, html) }
   }
 
@@ -225,7 +226,7 @@ export function createEditor(root, deps) {
   const mark = el => { for (const n of nodesEl.children) n.classList.toggle('target', n === el) }
 
   function addNode(provider, at) {
-    const n = { id: uid(), title: `任务 ${flow.nodes.length + 1}`, prompt: '', provider: provider || null, x: Math.round(at.x), y: Math.round(at.y), image: false, confirm: false, write: false, browser: false, mcpServers: [] }
+    const n = { id: uid(), title: `${tr('任务')} ${flow.nodes.length + 1}`, prompt: '', provider: provider || null, x: Math.round(at.x), y: Math.round(at.y), image: false, confirm: false, write: false, browser: false, mcpServers: [] }
     flow.nodes.push(n)
     commit()
     nodesEl.querySelector(`[data-node="${n.id}"]`).classList.add('born')
@@ -250,7 +251,7 @@ export function createEditor(root, deps) {
     const todo = [to], seen = new Set()
     while (todo.length) {
       const id = todo.pop()
-      if (id === from) return deps.notice('这样连会绕成一个圈，后面的任务不能反过来连到前面')
+      if (id === from) return deps.notice(tr('这样连会绕成一个圈，后面的任务不能反过来连到前面'))
       if (!seen.has(id)) { seen.add(id); todo.push(...flow.edges.filter(e => e.from === id).map(e => e.to)) }
     }
     deps.notice('')
@@ -377,7 +378,7 @@ export function createEditor(root, deps) {
     if (what === 'watch') { selected = null; showPanel(); live() }
     if (what === 'fit') fit()
     if (what === 'undo') undoLast()
-    if (what === 'delete' && confirm(flow.builtin ? '还原成自带的样子？你在这个流程上的改动会丢掉。' : `删除「${flow.name}」？`)) {
+    if (what === 'delete' && confirm(flow.builtin ? tr('还原成自带的样子？你在这个流程上的改动会丢掉。') : `${tr('删除「')}${flow.name}${english ? '”?' : '」？'}`)) {
       clearTimeout(saveTimer); dirty = false
       const { id } = flow
       deps.attempt(async () => { await saving.catch(() => {}); await deps.api(`/api/flows/${id}/delete`, {}); await deps.onDelete(id) })
@@ -429,9 +430,9 @@ export function createEditor(root, deps) {
       q('[data-run-pick]').innerHTML = deps.attach.button('run')
       drawTray()
       text.value = ''
-      text.placeholder = flow.placeholder || '这次的整体需求（可不填，每个任务都会看到）'
+      text.placeholder = flow.placeholder || tr('这次的整体需求（可不填，每个任务都会看到）')
       q('[data-chips]').innerHTML = deps.getProviders().map(p => `<button type="button" class="chip" data-chip="${esc(p.id)}"><i class="dot ${esc(p.id)}"></i>${esc(p.name)}</button>`).join('')
-      q('[data-flows]').innerHTML = `<option value="">换一个流程</option>${deps.getFlows().filter(x => x.id !== flow.id).map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}`
+      q('[data-flows]').innerHTML = `<option value="">${tr('换一个流程')}</option>${deps.getFlows().filter(x => x.id !== flow.id).map(x => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join('')}`
       q('[data-flows]').hidden = deps.getFlows().length < 2
       drawDelete()
       drawPanel()
