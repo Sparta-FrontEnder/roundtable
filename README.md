@@ -166,7 +166,7 @@ curl -s http://localhost:4317/api/setup
 早期版本（0.1.0），可能有问题，也可能随时改动。
 
 - [开发计划](docs/PLAN.md)
-- [第 1 步：出图验证](docs/STEP1-出图验证.md)
+- [第 1 步：出图验证](docs/STEP1-image-test.md)
 
 ## 许可证
 
