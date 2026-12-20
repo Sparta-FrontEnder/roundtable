@@ -1,0 +1,525 @@
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
+
+const tmp = mkdtempSync(join(tmpdir(), 'roundtable-test-'))
+Object.assign(process.env, {
+  ROUNDTABLE_DATA: join(tmp, 'data'), CODEX_HOME: join(tmp, 'codex'),
+  ROUNDTABLE_CLAUDE_BIN: join(import.meta.dirname, 'fake-claude.mjs'),
+  ROUNDTABLE_CODEX_BIN: join(import.meta.dirname, 'fake-codex.mjs'),
+})
+const store = await import('../src/store.js')
+const { act, cancel, isBusy, send } = await import('../src/engine.js')
+const { buildArgs: claudeArgs, onlyReads, default: claude } = await import('../src/adapters/claude.js')
+const { buildArgs: codexArgs, sessionInfo, default: codex } = await import('../src/adapters/codex.js')
+const { getFlow, normalize, problem, saveFlow, deleteFlow } = await import('../src/flows.js')
+await store.load()
+
+const fresh = () => store.create(store.defaultCwd)
+async function idle(conv) {
+  for (let i = 0; i < 500 && isBusy(conv.id); i++) await new Promise(r => setTimeout(r, 20))
+  assert.ok(!isBusy(conv.id), '没有在限定时间内结束')
+}
+async function ask(conv, body) { const t = await send(conv, body); await idle(conv); return t }
+const council = (text, extra) => ({ mode: 'council', text, participants: ['claude', 'codex'], chair: 'claude', min: 1, max: 1, ...extra })
+const of = (t, p, r = 0) => t.rounds[r].answers.find(a => a.provider === p)
+
+test('单问：第二次接着原会话', async () => {
+  const c = fresh()
+  const a = await ask(c, { mode: 'single', provider: 'codex', text: '你好' })
+  assert.equal(a.status, 'done')
+  const b = await ask(c, { mode: 'single', provider: 'codex', text: '继续' })
+  assert.match(b.answers[0].text, /exec resume/)
+  assert.doesNotMatch(b.answers[0].text, /此前的对话/)
+})
+
+test('换一家接着问，会带上之前的对话', async () => {
+  const c = fresh()
+  await ask(c, { mode: 'single', provider: 'codex', text: '暗号是芒果' })
+  const b = await ask(c, { mode: 'single', provider: 'claude', text: '暗号是什么' })
+  assert.match(b.answers[0].text, /此前的对话[\s\S]*暗号是芒果[\s\S]*现在的问题/)
+})
+
+test('会商：各答各的，主持人看不到名字，也不接原会话', async () => {
+  const c = fresh()
+  const t = await ask(c, council('选甲还是乙'))
+  assert.equal(t.status, 'done')
+  assert.doesNotMatch(of(t, 'claude').text, /codex收到/)
+  assert.doesNotMatch(of(t, 'codex').text, /claude收到/)
+  const prompt = t.merge.result._prompt
+  assert.match(prompt, /<回答 A>/); assert.match(prompt, /<回答 B>/)
+  assert.doesNotMatch(prompt.replace(/(claude|codex)收到/g, ''), /Claude|GPT/)
+  assert.equal(c.sessions.claude.id, 'claude-session')
+})
+
+test('会商：拍板后，结论带进下一次提问', async () => {
+  const c = fresh()
+  const t = await ask(c, council('选甲还是乙'))
+  await act(c, t.id, { type: 'decide', index: 0, choice: '乙' })
+  const n = await ask(c, { mode: 'single', provider: 'codex', text: '那怎么做' })
+  assert.match(n.answers[0].text, /用户拍板：乙/)
+})
+
+test('会商：一家失败时说清楚，重试只补失败的', async () => {
+  const c = fresh()
+  const t = await ask(c, council('CODEX_FAIL'))
+  assert.equal(of(t, 'codex').error, '模型不可用')
+  assert.match(t.error, /只有一家/)
+  assert.equal(t.merge.result, undefined)
+})
+
+test('会商：讲清楚了就停，但不少于最少轮数；观点互相交换', async () => {
+  const t = await ask(fresh(), council('题目', { min: 2, max: 5 }))
+  assert.equal(t.rounds.length, 2)
+  assert.match(of(t, 'codex', 1).text, /exec resume[\s\S]*第 2 轮[\s\S]*claude收到[\s\S]*重点回应：\n- 价格/)
+  assert.match(of(t, 'claude', 1).text, /codex收到/)
+  assert.match(t.merge.result._prompt, /经过 2 轮/)
+  assert.ok(!t.merge.result._args.includes('--resume'), '总结用全新会话')
+})
+
+test('会商：一直有争议就到最多轮数为止', async () => {
+  const t = await ask(fresh(), council('ARGUE', { min: 2, max: 3 }))
+  assert.equal(t.rounds.length, 3); assert.equal(t.rounds[2].check.result, undefined); assert.equal(t.status, 'done')
+})
+
+test('会商：先和主持人梳理，补充后再分发', async () => {
+  const c = fresh()
+  const t = await ask(c, council('芒果', { brief: true }))
+  assert.equal(t.status, 'waiting'); assert.equal(t.rounds, undefined); assert.equal(t.brief.topic, '梳理:芒果')
+  await act(c, t.id, { type: 'brief', text: '改成西瓜' }); await idle(c)
+  assert.deepEqual(t.brief.messages.map(m => m.from), ['ai', 'user', 'ai']); assert.equal(t.brief.topic, '梳理:西瓜')
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.match(of(t, 'codex').text, /主持人梳理后的议题：\n梳理:西瓜/)
+})
+
+test('过程：思考、动作都留下，正式回答不重复；知道窗口用了多少', async () => {
+  const t = await ask(fresh(), council('题目'))
+  assert.deepEqual(of(t, 'claude').trace.map(x => [x.kind, x.text]), [['think', '先想一想'], ['do', '搜索 豆浆']])
+  assert.deepEqual(of(t, 'claude').usage, { used: 50110, window: 200000 })
+  assert.deepEqual(of(t, 'codex').trace.map(x => [x.kind, x.text]), [['say', '我先权衡一下'], ['do', '搜索 豆浆机']])
+  assert.match(of(t, 'codex').text, /进度说明/)
+})
+
+test('到 85% 自动压缩，并告诉用户', async () => {
+  const t = await ask(fresh(), { mode: 'single', provider: 'claude', text: 'COMPACT' })
+  assert.match(t.answers[0].text, /压缩线 85/); assert.match(t.answers[0].trace.find(x => x.kind === 'note').text, /自动压缩/)
+  assert.equal(t.answers[0].usage.used, 900)
+  assert.ok(codexArgs({}, undefined, 100000).includes('model_auto_compact_token_limit=85000'))
+  // Codex 的窗口大小从它自己的会话记录里读
+  const now = new Date(), two = n => String(n).padStart(2, '0')
+  const id = now.getTime().toString(16).padStart(12, '0').replace(/(.{8})/, '$1-') + '-7abc-8abc-123456789abc'
+  const dir = join(process.env.CODEX_HOME, 'sessions', String(now.getFullYear()), two(now.getMonth() + 1), two(now.getDate()))
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, `rollout-x-${id}.jsonl`), [{ type: 'compacted', payload: {} }, { type: 'event_msg', payload: { type: 'token_count', info: { last_token_usage: { total_tokens: 7 }, model_context_window: 10 } } }].map(x => JSON.stringify(x)).join('\n'))
+  assert.deepEqual(await sessionInfo(id), { compacted: 1, used: 7, window: 10 })
+  assert.equal(await sessionInfo('nope'), null)
+})
+
+test('对话放不下时换到新对话，带上之前的内容接着做', async () => {
+  const c = fresh()
+  await ask(c, { mode: 'single', provider: 'claude', text: '暗号是芒果' })
+  const t = await ask(c, { mode: 'single', provider: 'claude', text: 'FULL' })
+  assert.equal(t.status, 'done'); assert.doesNotMatch(t.answers[0].text, /--resume/); assert.match(t.answers[0].text, /暗号是芒果/)
+  assert.match(t.answers[0].trace[0].text, /新对话/)
+})
+
+test('会议：总结后可以同时单独追问几家，接各自的会话，带上结论', async () => {
+  const c = fresh()
+  const t = await ask(c, council('题目'))
+  const label = p => t.members.find(m => m.provider === p).label
+  const say = (p, text) => act(c, t.id, { type: 'chat', member: label(p), text })
+  await say('claude', '为什么'); await say('codex', '多少钱')
+  await assert.rejects(say('codex', '再问'), /还在回答/)
+  await assert.rejects(send(c, { mode: 'single', provider: 'claude', text: 'x' }), /还在跑/)
+  await idle(c)
+  const [a] = t.chats[label('claude')], [b] = t.chats[label('codex')]
+  assert.equal(a.status, 'done'); assert.match(a.text, /--resume[\s\S]*共识[\s\S]*为什么/); assert.match(b.text, /exec resume[\s\S]*多少钱/)
+  assert.equal(t.status, 'done')
+  await say('codex', '第二问'); await idle(c)
+  assert.doesNotMatch(t.chats[label('codex')][1].text, /共识/)
+  const n = await ask(c, { mode: 'single', provider: 'claude', text: '下一个' })
+  assert.match(n.answers[0].text, /单独追问 GPT：多少钱/)
+})
+
+const node = (id, extra) => ({ id, title: id, prompt: `做${id}`, provider: 'claude', x: 0, y: 0, ...extra })
+const flow = (nodes, ...edges) => ({ name: '测试', nodes, edges: edges.map(([from, to]) => ({ from, to })) })
+let n = 0
+async function runFlow(conv, f, text = '') {
+  const id = `t${n++}`
+  await saveFlow(id, f)
+  return ask(conv, { mode: 'pipeline', pipeline: id, text })
+}
+const step = (t, id) => t.steps.find(s => s.id === id)
+
+test('流水线：出图、重画、确认后图片交给下一个任务', async () => {
+  const c = fresh()
+  const t = await ask(c, { mode: 'pipeline', pipeline: 'image-to-design', text: '一只猫' })
+  const img = step(t, 'image'), design = step(t, 'design')
+  assert.equal(t.status, 'waiting'); assert.equal(img.status, 'waiting'); assert.equal(design.status, 'pending')
+  const [first] = img.files
+  await act(c, t.id, { type: 'revise', step: 'image', feedback: '换成狗' }); await idle(c)
+  assert.match(img.text, /exec resume[\s\S]*换成狗/)
+  assert.equal(img.files.length, 1, '只拿这次新画的')
+  assert.notEqual(img.files[0], first)
+  assert.deepEqual(img.history[0].files, [first])
+  await act(c, t.id, { type: 'approve', step: 'image' }); await idle(c)
+  assert.ok(design.text.includes(img.files[0]), 'Claude 拿到的是确认过的图')
+  assert.match(design.text, /mcp__figma/)
+  await act(c, t.id, { type: 'approve', step: 'design' })
+  assert.equal(t.status, 'done'); assert.ok(!isBusy(c.id))
+})
+
+test('流水线：分叉同时跑，汇合要等全部完成并拿到各家结果', async () => {
+  const t = await runFlow(fresh(), flow(
+    [node('起点'), node('左', { provider: 'codex' }), node('右'), node('汇合')],
+    ['起点', '左'], ['起点', '右'], ['左', '汇合'], ['右', '汇合']), '总需求')
+  assert.equal(t.status, 'done')
+  const [a, l, r, z] = ['起点', '左', '右', '汇合'].map(id => step(t, id))
+  assert.ok(l.startedAt >= a.endedAt && r.startedAt >= a.endedAt)
+  assert.ok(l.startedAt < r.endedAt && r.startedAt < l.endedAt, '左右应该重叠')
+  assert.ok(z.startedAt >= Math.max(l.endedAt, r.endedAt))
+  assert.match(z.text, /来自="左"[\s\S]*来自="右"/); assert.match(z.text, /整体需求：\n总需求/)
+})
+
+test('流水线：一个失败不影响别的分支，重试只补没完成的', async () => {
+  const c = fresh()
+  const t = await runFlow(c, flow([node('坏', { prompt: 'CLAUDE_FAIL' }), node('坏后'), node('好')], ['坏', '坏后']))
+  assert.equal(t.status, 'error')
+  assert.deepEqual(['坏', '坏后', '好'].map(id => step(t, id).status), ['error', 'pending', 'done'])
+  const { endedAt } = step(t, '好')
+  step(t, '坏').def.prompt = '好了'
+  await act(c, t.id, { type: 'retry' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.equal(step(t, '好').endedAt, endedAt)
+})
+
+test('流水线：回头改前面的任务，后面的会重做', async () => {
+  const c = fresh()
+  const t = await runFlow(c, flow([node('甲'), node('乙'), node('无关')], ['甲', '乙']))
+  const untouched = step(t, '无关').endedAt
+  await act(c, t.id, { type: 'revise', step: '甲', feedback: '短一点' }); await idle(c)
+  assert.equal(t.status, 'done')
+  assert.match(step(t, '乙').text, /短一点/)
+  assert.equal(step(t, '乙').history.length, 1); assert.equal(step(t, '无关').endedAt, untouched)
+})
+
+test('流水线：另一条分支还在跑时可以确认；停止后能接着跑', async () => {
+  const c = fresh()
+  await saveFlow('slow', flow([node('快', { confirm: true }), node('快后'), node('慢', { prompt: 'SLOW' })], ['快', '快后']))
+  const t = await send(c, { mode: 'pipeline', pipeline: 'slow', text: '' })
+  const until = async f => { for (let i = 0; i < 200 && !f(); i++) await new Promise(r => setTimeout(r, 20)); assert.ok(f()) }
+  await until(() => step(t, '快').status === 'waiting')
+  await act(c, t.id, { type: 'approve', step: '快' })
+  await until(() => step(t, '快后').status === 'done')
+  assert.equal(t.status, 'running')
+  cancel(c.id); await idle(c)
+  assert.equal(t.status, 'cancelled'); assert.equal(step(t, '慢').status, 'cancelled')
+  step(t, '慢').def.prompt = '好'
+  await act(c, t.id, { type: 'retry' }); await idle(c)
+  assert.equal(t.status, 'done')
+})
+
+test('流水线：没出图算失败，修改意见在重试时还在', async () => {
+  const c = fresh()
+  const t = await runFlow(c, flow([node('图', { provider: 'codex', image: true, prompt: 'NO_IMAGE' })]))
+  assert.match(step(t, '图').error, /没有生成图片/)
+  await act(c, t.id, { type: 'revise', step: '图', feedback: 'CODEX_FAIL 意见' }); await idle(c)
+  assert.equal(step(t, '图').feedback, 'CODEX_FAIL 意见')
+})
+
+test('监工：先梳理需求，不合格打回重做，最后写总结', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('好'), node('差', { prompt: '做坏的' })], ['好', '差']), supervisor: 'claude' }, '芒果')
+  assert.equal(t.status, 'waiting'); assert.equal(t.phase, 'brief'); assert.ok(t.steps.every(s => s.status === 'pending'))
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.equal(t.status, 'done')
+  assert.match(step(t, '好').text, /整体需求：\n梳理:芒果/)
+  assert.equal(step(t, '差').history.length, 1); assert.equal(step(t, '差').history[0].review.pass, false)
+  assert.match(step(t, '差').text, /补上内容/); assert.equal(step(t, '差').review.pass, true)
+  assert.equal(t.report.status, 'done'); assert.match(t.report.text, /打回次数="1"/)
+})
+
+test('监工：打回两次还不行，就停下来交给用户', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('难', { prompt: 'ALWAYSBAD' }), node('后')], ['难', '后']), supervisor: 'claude' })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.equal(t.status, 'waiting'); assert.equal(step(t, '难').history.length, 2); assert.equal(step(t, '后').status, 'pending')
+  await act(c, t.id, { type: 'approve', step: '难' }); await idle(c)
+  assert.equal(t.status, 'done')
+})
+
+const waitFor = async f => { for (let i = 0; i < 300 && !f(); i++) await new Promise(r => setTimeout(r, 20)); assert.ok(f()) }
+test('Chrome：每次操作都先问，同意才放行；别的越权请求直接拒绝', async () => {
+  const c = fresh()
+  const t = await send(c, { mode: 'single', provider: 'claude', text: 'x', browser: true })
+  const [slot] = t.answers
+  await waitFor(() => slot.asks?.length === 1)
+  assert.deepEqual(slot.asks[0].steps, ['打开 https://example.com', '点击（AI 说明：点链接）'])
+  const first = slot.asks[0].id
+  await act(c, t.id, { type: 'answer', ask: first, yes: true })
+  await waitFor(() => slot.asks?.length === 1 && slot.asks[0].id !== first)
+  assert.deepEqual(slot.asks[0].steps, ['输入「你好」']); assert.equal(slot.asks[0].page, 'https://example.com')
+  await assert.rejects(act(c, t.id, { type: 'answer', ask: first, yes: true }), /已经结束/)
+  await assert.rejects(act(fresh(), t.id, { type: 'answer', ask: slot.asks[0].id, yes: true }), /没有这条/)
+  await act(c, t.id, { type: 'answer', ask: slot.asks[0].id, yes: false }); await idle(c)
+  assert.match(slot.text, /^allow deny deny \[/); assert.equal(slot.asks, undefined)
+})
+
+test('Chrome：同时只给一个任务用；等待同意时可以停止', async () => {
+  const c = fresh()
+  await saveFlow('chrome', flow([node('a', { browser: true }), node('b', { browser: true })]))
+  const t = await send(c, { mode: 'pipeline', pipeline: 'chrome', text: '' })
+  await waitFor(() => t.steps.some(s => s.asks?.length))
+  await new Promise(r => setTimeout(r, 150))
+  assert.equal(t.steps.filter(s => s.asks?.length).length, 1)
+  assert.match(t.steps.find(s => !s.asks?.length).progress, /等另一个任务/)
+  cancel(c.id); await idle(c)
+  assert.equal(t.status, 'cancelled')
+  const d = fresh()
+  const again = await send(d, { mode: 'single', provider: 'claude', text: 'x', browser: true })
+  await waitFor(() => again.answers[0].asks?.length) // 停止后 Chrome 会还回来
+  cancel(d.id); await idle(d)
+})
+
+test('Chrome：GPT 做不到每次先问，直接说明', async () => {
+  await assert.rejects(send(fresh(), { mode: 'single', provider: 'codex', text: 'x', browser: true }), /请换成 Claude/)
+  assert.match(problem(normalize(flow([node('a', { provider: 'codex', browser: true })]))), /要用 Chrome/)
+  const args = claudeArgs({ access: 'read', browser: true })
+  assert.match(args[args.indexOf('--settings') + 1], /navigate/); assert.ok(!claudeArgs({ access: 'read' }).includes('--chrome'))
+})
+
+test('会改文件的任务不会同时跑', async () => {
+  const t = await runFlow(fresh(), flow([node('写1', { write: true }), node('写2', { write: true, provider: 'codex' })]))
+  const [a, b] = t.steps
+  assert.ok(a.startedAt >= b.endedAt || b.startedAt >= a.endedAt)
+  assert.match(step(t, '写1').text, /acceptEdits/); assert.match(step(t, '写2').text, /workspace-write/)
+})
+
+test('Codex 的 MCP：放行选中的，没配置的和能控制电脑的会拒绝', async () => {
+  const t = await ask(fresh(), { mode: 'single', provider: 'codex', text: 'x', mcpServers: ['maxcut-ai'] })
+  assert.match(t.answers[0].text, /mcp_servers\.maxcut-ai\.default_tools_approval_mode="approve"/)
+  for (const s of ['cua_repl', 'nope']) {
+    const bad = await ask(fresh(), { mode: 'single', provider: 'codex', text: 'x', mcpServers: [s] })
+    assert.match(bad.error, /没有配置/)
+  }
+})
+
+test('账号里的服务：Claude 查看直接放行，发送要先问，没选的一律拒绝', async () => {
+  const c = fresh(), t = await send(c, { mode: 'single', provider: 'claude', text: 'x', mcpServers: ['claude_ai_Gmail', 'figma'] })
+  const [slot] = t.answers
+  await waitFor(() => slot.asks?.length === 1)
+  assert.equal(slot.asks[0].app, 'Gmail')
+  assert.deepEqual(slot.asks[0].steps, ['发送邮件', '收件人：["a@example.com"]', '主题：你好', '正文：正文内容'])
+  await act(c, t.id, { type: 'answer', ask: slot.asks[0].id, yes: false }); await idle(c)
+  assert.match(slot.text, /^allow deny deny deny \[/)
+  const args = claudeArgs({ access: 'read', mcpServers: ['claude_ai_Gmail', 'figma'] })
+  assert.doesNotMatch(args[args.indexOf('--allowedTools') + 1], /Gmail/); assert.match(args[args.indexOf('--allowedTools') + 1], /mcp__figma/)
+  assert.ok(JSON.parse(args[args.indexOf('--settings') + 1]).permissions.ask.includes('mcp__claude_ai_Gmail')); assert.ok(!args.includes('--chrome'))
+  for (const [s, tool, yes] of [['Gmail', 'get_thread', 1], ['Slack', 'slack_read_channel', 1], ['Notion', 'notion-search', 1], ['Slack', 'slack_send_message', 0], ['Gmail', 'create_draft', 0], ['X', 'get_or_create_page', 0], ['X', 'whatever', 0], ['X', 'reader', 0]]) assert.equal(onlyReads(`claude_ai_${s}`, tool), Boolean(yes), tool)
+})
+
+test('账号里的服务：GPT 默认全关，选中的只许查看', async () => {
+  assert.ok(codexArgs({}).includes('apps._default.enabled=false'))
+  const t = await ask(fresh(), { mode: 'single', provider: 'codex', text: 'APP_WRITE', mcpServers: ['app_connector_drive'] })
+  assert.match(t.answers[0].text, /apps\.connector_drive\.enabled=true .*apps\.connector_drive\.default_tools_approval_mode="writes"/)
+  assert.match(t.answers[0].warnings[0], /没有执行/)
+  const bad = await ask(fresh(), { mode: 'single', provider: 'codex', text: 'x', mcpServers: ['app_connector_openai_x'] })
+  assert.match(bad.error, /没有配置/)
+})
+
+test('外接工具列表：说清楚哪来的，哪个要重新登录', async () => {
+  const c = await claude.detect()
+  assert.deepEqual(c.mcpServers.map(m => [m.id, m.name, m.account, m.note]), [['claude_ai_Gmail', 'Gmail', true, '你的 Claude 账号'], ['figma', 'figma', false, 'mcp.figma.com'], ['maxcut-ai', 'maxcut-ai', false, '这台电脑上的「MaxCut」']])
+  assert.deepEqual(c.needLogin, ['Slack'])
+  assert.deepEqual((await codex.detect()).mcpServers.map(m => m.id), ['maxcut-ai', 'app_connector_drive'])
+  assert.ok((await codex.detect({ fresh: true })).mcpServers.some(m => m.id === 'app_connector_gmail')) // 刚连上的，重新检查能看到
+})
+
+test('流程检查：说清楚哪个任务有什么问题', () => {
+  const p = (...a) => problem(normalize(flow(...a)))
+  assert.match(p([]), /还没有任务/)
+  assert.match(p([node('a', { provider: null })]), /「a」还没有分配 AI/)
+  assert.match(p([node('a', { prompt: ' ' })]), /还没写任务简介/)
+  assert.match(p([node('a', { image: true })]), /Claude 不能出图/)
+  assert.match(p([node('a'), node('b')], ['a', 'b'], ['b', 'a']), /一个圈/)
+  assert.equal(p([node('a'), node('b')], ['a', 'b']), null)
+})
+
+test('流程保存：去掉坏数据；自带的流程可以改，也能还原', async () => {
+  const f = normalize({ nodes: [node('a'), { id: '../x' }, node('b', { mcpServers: ['figma', 'a b;'] })], edges: [{ from: 'a', to: 'b' }, { from: 'a', to: 'b' }, { from: 'a', to: 'zz' }, { from: 'a', to: 'a' }] })
+  assert.equal(f.nodes.length, 2); assert.deepEqual(f.edges, [{ from: 'a', to: 'b' }]); assert.deepEqual(f.nodes[1].mcpServers, ['figma'])
+  const before = await getFlow('image-to-design')
+  await saveFlow('image-to-design', { ...before, name: '改过' })
+  assert.equal((await getFlow('image-to-design')).name, '改过')
+  await deleteFlow('image-to-design')
+  assert.equal((await getFlow('image-to-design')).name, before.name)
+  assert.equal(await saveFlow('../x', f), null)
+})
+
+test('取消会真的停下，之后可以重试', async () => {
+  const c = fresh()
+  const t = await send(c, { mode: 'single', provider: 'claude', text: 'SLOW' })
+  await assert.rejects(send(c, { mode: 'single', provider: 'claude', text: '再来' }), /还在跑/)
+  setTimeout(() => cancel(c.id), 200)
+  await idle(c)
+  assert.equal(t.status, 'cancelled')
+})
+
+test('错误和被拒的工具都会显示出来', async () => {
+  const a = await ask(fresh(), { mode: 'single', provider: 'claude', text: 'CLAUDE_FAIL' })
+  assert.equal(a.error, '额度用完了')
+  const b = await ask(fresh(), { mode: 'single', provider: 'claude', text: 'DENY' })
+  assert.match(b.answers[0].warnings[0], /Bash/)
+})
+
+test('权限参数：只读时不放行写入和命令', () => {
+  const read = claudeArgs({ access: 'read', images: ['/a/b/c.png'] })
+  assert.equal(read[read.indexOf('--tools') + 1], 'Read,Grep,Glob,WebSearch')
+  assert.equal(read[read.indexOf('--add-dir') + 1], '/a/b')
+  const none = claudeArgs({ access: 'none' })
+  assert.equal(none[none.indexOf('--tools') + 1], '')
+  const mcp = claudeArgs({ access: 'read', mcpServers: ['figma'] })
+  assert.doesNotMatch(mcp[mcp.indexOf('--tools') + 1], /Edit|Write|Bash/); assert.ok(!mcp.includes('--strict-mcp-config'))
+  assert.match(mcp[mcp.indexOf('--allowedTools') + 1], /mcp__figma/)
+  assert.doesNotMatch(claudeArgs({ access: 'write' }).join(' '), /Bash/)
+  assert.ok(codexArgs({}).includes('sandbox_mode="read-only"'))
+})
+
+const files = await import('../src/files.js')
+const { execFileSync } = await import('node:child_process')
+const put = (name, data) => { const p = join(tmp, name); writeFileSync(p, data); return p }
+// 用系统自带的 zip 拼出最小的 Office 文件
+function office(name, parts) {
+  const dir = mkdtempSync(join(tmp, 'zip-'))
+  for (const [f, xml] of Object.entries(parts)) { mkdirSync(join(dir, f, '..'), { recursive: true }); writeFileSync(join(dir, f), xml) }
+  execFileSync('zip', ['-qr', join(tmp, name), '.'], { cwd: dir })
+  return join(tmp, name)
+}
+const textOf = async f => (await files.forPrompt([f])).text
+
+test('附件：Word、Excel、PPT、中文编码都能变成文字', async () => {
+  const word = await files.fromPath(office('计划.docx', { 'word/document.xml': '<w:p><w:r><w:t>预算 &lt;两万&gt;</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:t>房租</w:t></w:p></w:tc><w:tc><w:p><w:t>3800</w:t></w:p></w:tc></w:tr></w:tbl>', 'word/media/a.png': 'x' }))
+  assert.match(await textOf(word), /预算 <两万>\n房租\t3800/); assert.match(word.note, /1 张图没有读/)
+  const sheet = await files.fromPath(office('账.xlsx', {
+    'xl/workbook.xml': '<sheets><sheet name="流水" r:id="r1"/></sheets>', 'xl/_rels/workbook.xml.rels': '<Relationship Id="r1" Target="worksheets/sheet1.xml"/>',
+    'xl/sharedStrings.xml': '<sst><si><t>日期</t></si><si><r><t>备</t></r><r><t>注,1</t></r></si></sst>', 'xl/styles.xml': '<cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs>',
+    'xl/worksheets/sheet1.xml': '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row><row r="2"><c r="A2" s="1"><v>46357</v></c><c r="B2" s="1"/><c r="C2"><f>1+1</f><v>2</v></c></row>' }))
+  assert.match(await textOf(sheet), /工作表：流水】\n日期,,"备注,1"\n2026-12-01,,2/)
+  const deck = await files.fromPath(office('稿.pptx', { 'ppt/slides/slide10.xml': '<a:p><a:t>最后</a:t></a:p>', 'ppt/slides/slide2.xml': '<a:p><a:t>先</a:t></a:p>' }))
+  assert.match(await textOf(deck), /第 1 页】\n先[\s\S]*第 2 页】\n最后/)
+  assert.equal(files.decodeText(Buffer.from([0xb6, 0xb9, 0xbd, 0xac])), '豆浆')
+  assert.equal((await files.fromPath(put('a.bin', Buffer.from([1, 0, 2])))).kind, 'other')
+  assert.match((await files.fromPath(put('坏.docx', '不是压缩包'))).note, /打不开/)
+  assert.match((await files.fromPath(put('坏.png', '不是图片'))).note, /打不开/)
+})
+
+test('附件：路径的几种写法；放登录信息的地方不给', async () => {
+  const p = put('我的 笔记.txt', '内容')
+  for (const way of [p, p.replace(/ /g, '\\ '), `file://${encodeURI(p)}`]) assert.equal((await files.fromPath(way))?.name, '我的 笔记.txt')
+  assert.equal(await files.fromPath('/no/such'), null); assert.equal(await files.fromPath('../package.json'), null)
+  mkdirSync(join(tmp, '.ssh')); await assert.rejects(files.fromPath(put('.ssh/id', 'x')), /登录信息/)
+  await assert.rejects(files.fromPath('~'), /范围太大/); await assert.rejects(files.load(['../../x']), /没有这个附件/)
+  assert.equal((await files.fromPath(tmp)).kind, 'folder')
+})
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+test('附件：会议里主持人和各家都看得到，只给一次；换一家还能打开', async () => {
+  const c = fresh(), [doc, pic] = [await files.fromPath(put('说明.txt', '暗号蓝鲸')), await files.fromPath(put('图.png', PNG))]
+  const t = await ask(c, { ...council('看看', { brief: true, min: 2, max: 2 }), files: [doc.id, pic.id] })
+  const extra = await files.fromPath(put('补充.txt', '暗号红狐'))
+  await act(c, t.id, { type: 'brief', text: '', files: [extra.id] }); await idle(c)
+  assert.equal(t.brief.messages[1].files[0].name, '补充.txt')
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  for (const p of ['claude', 'codex']) {
+    assert.match(of(t, p).text, /<附件 名称="说明.txt">\n暗号蓝鲸[\s\S]*暗号红狐/); assert.match(of(t, p).text, /原件\.png/)
+    assert.doesNotMatch(of(t, p, 1).text.split('第 2 轮讨论')[0], /原件\.png/)
+  }
+  assert.match(of(t, 'codex').text, /--image=/)
+  const n = await ask(c, { mode: 'single', provider: 'claude', text: '' , files: [pic.id] })
+  assert.equal(n.text, '请看附件'); assert.match(n.answers[0].text, new RegExp(`--add-dir .*${doc.id}`)); assert.match(n.answers[0].text, /"deny":\["Edit\(\/\//)
+})
+
+test('附件：流水线每个任务都能看到，重做时只给新的', async () => {
+  const c = fresh(), a = await files.fromPath(put('需求.txt', '暗号蓝鲸')), b = await files.fromPath(put('改.txt', '暗号红狐'))
+  await saveFlow('att', flow([node('甲'), node('乙', { provider: 'codex' })], ['甲', '乙']))
+  const t = await ask(c, { mode: 'pipeline', pipeline: 'att', text: '做', files: [a.id] })
+  assert.match(step(t, '甲').text, /暗号蓝鲸/); assert.match(step(t, '乙').text, /暗号蓝鲸/)
+  await act(c, t.id, { type: 'revise', step: '乙', feedback: '改', files: [b.id] }); await idle(c)
+  assert.match(step(t, '乙').text, /暗号红狐/); assert.doesNotMatch(step(t, '乙').text, /暗号蓝鲸/)
+})
+
+after(() => { for (const c of store.list()) cancel(c.id) })
+
+test('GPT 只接受 ChatGPT 登录，版本命令成功也不能替代登录', async () => {
+  const { default: codex } = await import('../src/adapters/codex.js')
+  try {
+    for (const mode of ['offline', 'Logged in using an API key']) {
+      process.env.FAKE_LOGIN = mode
+      assert.equal((await codex.detect()).loggedIn, false)
+      await assert.rejects(codex.run({ prompt: '你好' }), /ChatGPT/)
+    }
+  } finally { delete process.env.FAKE_LOGIN }
+  assert.equal((await codex.detect()).subscription, true)
+  assert.ok(codexArgs({ sessionId: 'x' }).includes('--ignore-user-config'))
+  assert.ok(!codexArgs({ mcpServers: ['maxcut-ai'] }).includes('--ignore-user-config'))
+})
+
+test('GPT 固定 Astra 6.3，首次和续聊默认 Medium，允许五档选择', async () => {
+  for (const request of [{}, { sessionId: 'old', mcpServers: ['maxcut-ai'] }]) {
+    const args = codexArgs(request)
+    assert.equal(args[args.indexOf('-m') + 1], 'gpt-6.3-astra')
+    assert.ok(args.includes('model_reasoning_effort="medium"'))
+  }
+  for (const effort of ['medium', 'high', 'xhigh', 'max', 'ultra']) {
+    assert.ok(codexArgs({ effort }).includes(`model_reasoning_effort="${effort}"`))
+  }
+  assert.throws(() => codexArgs({ params: { model: 'other' } }), /GPT-6.3-Astra/)
+  await assert.rejects(send(fresh(), { mode: 'single', provider: 'codex', text: '测试', tune: { codex: { effort: 'low' } } }), /思考强度/)
+  await assert.rejects(send(fresh(), { mode: 'single', provider: 'claude', text: '测试', tune: { claude: { model: 'gpt' } } }), /没有这个模型/)
+  await assert.rejects(send(fresh(), { mode: 'single', provider: 'claude', text: '测试', tune: { nobody: {} } }), /不能选/)
+  const c = fresh()
+  const first = await ask(c, { mode: 'single', provider: 'codex', text: '测试' })
+  assert.match(first.answers[0].text, /-m gpt-6\.3-astra -c model_reasoning_effort="medium"/)
+  assert.match((await ask(fresh(), { mode: 'single', provider: 'claude', text: '测试' })).answers[0].text, /--model opus --effort medium/)
+  const next = await ask(c, { mode: 'single', provider: 'codex', text: '继续', tune: { codex: { effort: 'max' } } })
+  assert.match(next.answers[0].text, /exec resume .*model_reasoning_effort="max"/)
+})
+
+test('会议和流水线用各家自己选的模型和强度', async () => {
+  const t = await ask(fresh(), council('议题', { tune: { codex: { effort: 'xhigh' }, claude: { model: 'sonnet', effort: 'low' } } }))
+  assert.match(of(t, 'codex').text, /model_reasoning_effort="xhigh"/)
+  assert.match(of(t, 'claude').text, /--model sonnet --effort low/)
+  assert.deepEqual([t.merge.model, t.merge.effort], t.merge.provider === 'claude' ? ['sonnet', 'low'] : ['gpt-6.3-astra', 'xhigh'])
+  const c = fresh()
+  const p = await ask(c, { mode: 'pipeline', pipeline: 'image-to-design', text: '画猫', tune: { codex: { effort: 'max' } } })
+  assert.match(step(p, 'image').text, /model_reasoning_effort="max"/)
+  await act(c, p.id, { type: 'revise', step: 'image', feedback: '画狗' }); await idle(c)
+  assert.match(step(p, 'image').text, /exec resume .*model_reasoning_effort="max"/)
+})
+
+test('画布上每个任务和监工可以自己选模型和强度，没选的跟着会议室', async () => {
+  const node = (id, provider, more) => ({ id, title: id, provider, prompt: '写', x: 0, y: 0, ...more })
+  const flow = normalize({ name: '选模型', supervisor: 'claude', supervisorTune: { model: 'haiku', effort: 'ultra' }, edges: [],
+    nodes: [node('a', 'claude', { model: 'sonnet', effort: 'max' }), node('b', 'claude', { model: 'gpt-6.3-astra' }), node('c', null, { model: 'opus' })] })
+  assert.deepEqual(flow.nodes.map(n => [n.model, n.effort]), [['sonnet', 'max'], [undefined, undefined], [undefined, undefined]])
+  assert.deepEqual(flow.supervisorTune, { model: 'haiku', effort: undefined })
+  flow.nodes.pop(); await saveFlow('tune-test', flow)
+  const c = fresh(), t = await ask(c, { mode: 'pipeline', pipeline: 'tune-test', text: '做', tune: { claude: { model: 'fable', effort: 'medium' } } })
+  assert.deepEqual([t.brief.model, t.brief.effort], ['haiku', 'medium'])
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.match(step(t, 'a').text, /--model sonnet --effort max/); assert.match(step(t, 'b').text, /--model fable --effort medium/)
+  assert.equal(t.report.model, 'haiku')
+})
+
+test('删除会话：记录、图片、附件副本一起删，别处还在用的附件留着，不会又写回来', async () => {
+  const { existsSync, mkdirSync } = await import('node:fs')
+  const up = id => join(store.DATA, 'uploads', id), only = crypto.randomUUID(), both = crypto.randomUUID()
+  for (const id of [only, both]) mkdirSync(up(id), { recursive: true })
+  const a = fresh(), b = fresh(), json = join(store.DATA, 'conversations', `${a.id}.json`)
+  a.turns.push({ id: 'x', status: 'done', files: [{ id: only }, { id: both }] }); b.turns.push({ id: 'y', status: 'done', files: [{ id: both }] })
+  mkdirSync(store.filesDir(a.id), { recursive: true }); store.changed(a); await store.flush(); assert.ok(existsSync(json))
+  store.changed(a); await store.remove(a); store.changed(a); await new Promise(r => setTimeout(r, 200))
+  assert.ok(!store.get(a.id) && !existsSync(json) && !existsSync(store.filesDir(a.id)) && !existsSync(up(only)))
+  assert.ok(existsSync(up(both)) && store.get(b.id))
+})

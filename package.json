@@ -1,0 +1,16 @@
+{
+  "name": "roundtable",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "一个对话框，同时用多个本机 AI 命令行（仅供个人使用，严禁商用）",
+  "license": "SEE LICENSE IN LICENSE",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test --test-timeout=20000 \"test/*.test.js\"",
+    "restart": "lsof -tiTCP:${PORT:-4317} -sTCP:LISTEN | xargs kill; sleep 2; npm start"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

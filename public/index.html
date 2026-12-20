@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roundtable</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='9' fill='none' stroke='%232348d6' stroke-width='5'/></svg>">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="restart" role="alert" hidden><b>Roundtable 更新了，需要重启</b><p>打开「终端」，粘贴下面这行并回车，然后刷新这个网页。</p><code>cd ~/Desktop/Roundtable &amp;&amp; npm run restart</code></div>
+<aside>
+  <div class="brand">Roundtable</div>
+  <button id="new" class="new">会议室</button>
+  <button id="flows" class="new">流程画布</button>
+  <nav id="list" aria-label="对话列表"></nav>
+  <div id="providers" class="providers"></div>
+</aside>
+<main class="fresh">
+  <header>
+    <h1 id="title">会议室</h1>
+    <div id="folder" class="folder"></div>
+  </header>
+  <div id="scroll"><picture id="hero"><source srcset="/hero-dark.webp" media="(prefers-color-scheme: dark)"><img src="/hero-light.webp" alt="" width="1200" height="800"></picture><div id="turns" class="turns"></div></div>
+  <section id="editor" aria-label="流程画布" hidden></section>
+  <form id="composer">
+    <div class="tray-frame">
+    <div class="card" data-drop="main" data-drop-main>
+      <div id="tray"></div>
+      <textarea id="text" rows="1" aria-label="输入" data-attach="main"></textarea>
+      <div class="foot">
+        <div class="modes" role="radiogroup" aria-label="模式">
+          <label><input type="radio" name="mode" value="council"><span>会议</span></label>
+          <label><input type="radio" name="mode" value="single"><span>单问</span></label>
+        </div>
+        <span id="pick"></span>
+        <button type="button" id="settings" aria-expanded="false" aria-controls="options"></button>
+        <div class="send-actions">
+          <button id="send" class="primary">发送</button>
+        </div>
+      </div>
+    </div>
+    <div id="options" class="options"></div>
+    </div>
+    <p id="notice" class="notice" role="alert"></p>
+  </form>
+</main>
+<dialog id="viewer"><img alt="放大查看"></dialog>
+<dialog id="tools" aria-labelledby="tools-title"></dialog>
+<script src="/gsap.js"></script>
+<script type="module" src="/app.js" onerror="document.getElementById('restart').hidden = false"></script>
+</body>
+</html>
