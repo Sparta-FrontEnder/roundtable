@@ -11,7 +11,7 @@ Object.assign(process.env, {
   ROUNDTABLE_CODEX_BIN: join(import.meta.dirname, 'fake-codex.mjs'),
 })
 const store = await import('../src/store.js')
-const { act, cancel, isBusy, send } = await import('../src/engine.js')
+const { act, cancel, isBusy, questionsIn, send } = await import('../src/engine.js')
 const { buildArgs: claudeArgs, onlyReads, default: claude } = await import('../src/adapters/claude.js')
 const { buildArgs: codexArgs, sessionInfo, default: codex } = await import('../src/adapters/codex.js')
 const { getFlow, normalize, problem, saveFlow, deleteFlow } = await import('../src/flows.js')
@@ -49,7 +49,7 @@ test('会商：各答各的，主持人看不到名字，也不接原会话', as
   assert.doesNotMatch(of(t, 'claude').text, /codex收到/)
   assert.doesNotMatch(of(t, 'codex').text, /claude收到/)
   const prompt = t.merge.result._prompt
-  assert.match(prompt, /<回答 A>/); assert.match(prompt, /<回答 B>/)
+  assert.match(prompt, /<专家 A>/); assert.match(prompt, /<专家 B>/)
   assert.doesNotMatch(prompt.replace(/(claude|codex)收到/g, ''), /Claude|GPT/)
   assert.equal(c.sessions.claude.id, 'claude-session')
 })
@@ -75,7 +75,10 @@ test('会商：讲清楚了就停，但不少于最少轮数；观点互相交�
   assert.equal(t.rounds.length, 2)
   assert.match(of(t, 'codex', 1).text, /exec resume[\s\S]*第 2 轮[\s\S]*claude收到[\s\S]*重点回应：\n- 价格/)
   assert.match(of(t, 'claude', 1).text, /codex收到/)
-  assert.match(t.merge.result._prompt, /经过 2 轮/)
+  assert.match(t.merge.result._prompt, /讨论了 2 轮/)
+  // 总结要看到每位专家每一轮说的，不能只有最后一轮
+  assert.equal(t.merge.result._prompt.match(/【第 1 轮】/g).length, 2)
+  assert.equal(t.merge.result._prompt.match(/【第 2 轮，最后的观点】/g).length, 2)
   assert.ok(!t.merge.result._args.includes('--resume'), '总结用全新会话')
 })
 
@@ -522,4 +525,66 @@ test('删除会话：记录、图片、附件副本一起删，别处还在用�
   store.changed(a); await store.remove(a); store.changed(a); await new Promise(r => setTimeout(r, 200))
   assert.ok(!store.get(a.id) && !existsSync(json) && !existsSync(store.filesDir(a.id)) && !existsSync(up(only)))
   assert.ok(existsSync(up(both)) && store.get(b.id))
+})
+
+// ---------- 中途问用户 ----------
+
+async function until(fn) { for (let i = 0; i < 300; i++) { const v = fn(); if (v) return v; await new Promise(r => setTimeout(r, 20)) } assert.fail('等不到') }
+
+test('中途提问：认得出格式，正文里提到的不算', () => {
+  assert.deepEqual(questionsIn('先说一句\n<ask_user>{"questions":[{"question":"多大？","options":["大",3]}]}</ask_user>'), [{ question: '多大？', why: '', options: ['大'] }])
+  assert.equal(questionsIn('<ask_user>写坏了</ask_user>')[0].question, '写坏了')
+  assert.equal(questionsIn(`说明 <ask_user>{}</ask_user> ${'后面还有很多正文。'.repeat(20)}`), null)
+  assert.equal(questionsIn('普通回答'), null)
+})
+
+test('中途提问：单问停下来等，填完接着原会话做', async () => {
+  const c = fresh(), t = await send(c, { mode: 'single', provider: 'claude', text: 'NEEDASK 买豆浆机' }), slot = t.answers[0]
+  const [a] = await until(() => slot.asks?.length && slot.asks)
+  assert.equal(slot.status, 'running'); assert.equal(a.questions[0].question, '预算多少？'); assert.deepEqual(a.questions[0].options, ['500 元', '1000 元'])
+  await assert.rejects(act(c, t.id, { type: 'answer', ask: a.id, answers: ['', ' '] }), /先填一下/)
+  await act(c, t.id, { type: 'answer', ask: a.id, answers: ['500 元', ''] }); await idle(c)
+  assert.equal(slot.status, 'done'); assert.match(slot.text, /--resume claude-session[\s\S]*预算多少？\n   500 元[\s\S]*几个人用？\n   （没有填）/)
+  assert.ok(slot.trace.some(x => x.kind === 'note' && /你答：500 元/.test(x.text))); assert.equal(slot.asks, undefined)
+  assert.deepEqual(t.asked, [{ question: '预算多少？', answer: '500 元' }])
+  // 换一家接着问，也知道用户补充过什么
+  const b = await ask(c, { mode: 'single', provider: 'codex', text: '继续' })
+  assert.match(b.answers[0].text, /用户在过程中补充的信息】\n- 问：预算多少？\n  答：500 元/)
+})
+
+test('中途提问：可以跳过，可以取消，不会没完没了', async () => {
+  const c = fresh(), t = await send(c, { mode: 'single', provider: 'claude', text: 'NEEDASK' }), slot = t.answers[0]
+  const first = (await until(() => slot.asks?.length && slot.asks))[0].id
+  await act(c, t.id, { type: 'answer', ask: first, answers: ['再问我'] })
+  await until(() => slot.asks?.length && slot.asks[0].id !== first)
+  cancel(c.id); await idle(c)
+  assert.equal(t.status, 'cancelled')
+  const k = fresh(), v = await send(k, { mode: 'single', provider: 'codex', text: 'GPTASK' })
+  await act(k, v.id, { type: 'answer', ask: (await until(() => v.answers[0].asks?.length && v.answers[0].asks))[0].id, skip: true }); await idle(k)
+  assert.equal(v.status, 'done'); assert.match(v.answers[0].text, /住在哪个城市？\n   （没有填）/); assert.equal(v.asked, undefined)
+  // 一直问就停下来报错
+  const d = fresh(), u = await send(d, { mode: 'single', provider: 'claude', text: 'NEEDASK' }), s = u.answers[0]
+  let last
+  for (let i = 0; i < 3; i++) { last = (await until(() => s.asks?.length && s.asks[0].id !== last && s.asks))[0].id; await act(d, u.id, { type: 'answer', ask: last, answers: ['再问我'] }) }
+  await idle(d); assert.equal(u.status, 'error'); assert.match(u.error, /一直在提问/)
+})
+
+test('中途提问：会议里两家各问各的，后面的轮次和总结都知道', async () => {
+  const c = fresh(), t = await send(c, council('NEEDASK GPTASK', { min: 2, max: 2 }))
+  await until(() => t.rounds?.[0].answers.every(a => a.asks?.length))
+  for (const a of t.rounds[0].answers) await act(c, t.id, { type: 'answer', ask: a.asks[0].id, answers: a.provider === 'codex' ? ['上海'] : ['800', '两个'] })
+  // 第二轮里别人的话带着暗号，假的会再问一次，跳过就行
+  for (let i = 0; i < 500 && isBusy(c.id); i++) { for (const a of t.rounds[1]?.answers ?? []) if (a.asks?.length) await act(c, t.id, { type: 'answer', ask: a.asks[0].id, skip: true }); await new Promise(r => setTimeout(r, 20)) }
+  assert.equal(t.status, 'done')
+  assert.match(t.merge.result._prompt, /答：上海/); assert.match(t.merge.result._prompt, /答：800/)
+})
+
+test('中途提问：流水线里后面的任务也知道答案', async () => {
+  const c = fresh(), n = (id, provider, prompt) => ({ id, title: id, provider, prompt, x: 0, y: 0 })
+  await saveFlow('asking', { name: '问', nodes: [n('a', 'claude', 'NEEDASK'), n('b', 'codex', '写')], edges: [{ from: 'a', to: 'b' }] })
+  const t = await send(c, { mode: 'pipeline', pipeline: 'asking', text: '' }), [a, b] = t.steps
+  const q = await until(() => a.asks?.length && a.asks[0])
+  assert.equal(b.status, 'pending')
+  await act(c, t.id, { type: 'answer', ask: q.id, answers: ['500 元'] }); await idle(c)
+  assert.equal(t.status, 'done'); assert.match(b.text, /答：500 元/)
 })

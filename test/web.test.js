@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,8 +9,12 @@ import { markdown } from '../public/markdown.js'
 
 // 要在第一个 test 之前启动：顶层 await 会让收尾提前执行
 const port = 20000 + Math.floor(Math.random() * 20000)
+// 假的 osascript 和 open，测试时不真的弹窗
+const bin = mkdtempSync(join(tmpdir(), 'roundtable-bin-')), log = join(bin, 'log')
+writeFileSync(join(bin, 'osascript'), `#!/bin/sh\nprintf '%s|' "$@" > '${log}'\nsleep 0.3\n[ -f '${bin}/cancel' ] || echo '/tmp/新 项目/'\n`, { mode: 0o755 })
+writeFileSync(join(bin, 'open'), `#!/bin/sh\nprintf '%s|' "$@" > '${log}'\n`, { mode: 0o755 })
 const child = spawn(process.execPath, [join(import.meta.dirname, '../src/server.js')], {
-  env: { ...process.env, PORT: port, ROUNDTABLE_DATA: mkdtempSync(join(tmpdir(), 'roundtable-web-')) }, stdio: ['ignore', 'pipe', 'inherit'],
+  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PORT: port, ROUNDTABLE_DATA: mkdtempSync(join(tmpdir(), 'roundtable-web-')) }, stdio: ['ignore', 'pipe', 'inherit'],
 })
 after(() => child.kill())
 await new Promise(r => child.stdout.once('data', r))
@@ -61,4 +65,16 @@ test('服务器：上传附件，别的网站传不了', async () => {
 test('服务器：网页文件都拿得到，别的拿不到', async () => {
   for (const f of ['app.js', 'attach.js', 'editor.js', 'drag.js', 'markdown.js', 'motion.js', 'gsap.js', 'style.css', 'icons.css', 'geist.woff2', 'hero-light.webp', 'hero-dark.webp']) assert.equal((await call('GET', `/${f}`)).code, 200, f)
   for (const f of ['/../package.json', '/package.json', '/..%2fsrc%2fserver.js']) assert.equal((await call('GET', f)).code, 404)
+})
+
+test('服务器：弹窗选文件夹、在访达里打开', { skip: process.platform !== 'darwin' }, async () => {
+  const pick = data => call('POST', '/api/folder', JSON_TYPE, JSON.stringify(data))
+  const [first, second] = await Promise.all([pick({ start: tmpdir() }), new Promise(r => setTimeout(r, 100)).then(() => pick({}))])
+  assert.equal(JSON.parse(first.body).path, '/tmp/新 项目'); assert.match(readFileSync(log, 'utf8'), new RegExp(`folder\\.jxa\\.js\\|.*新建\\|${tmpdir()}\\|`))
+  assert.equal(second.code, 400); assert.match(second.body, /已经打开了/)
+  writeFileSync(join(bin, 'cancel'), '')
+  assert.equal(JSON.parse((await pick({ start: '/no/such/dir', english: true })).body).path, ''); assert.match(readFileSync(log, 'utf8'), /create a new one\|$/)
+  assert.equal((await call('POST', '/api/folder', { ...JSON_TYPE, origin: 'http://evil.com' }, '{}')).code, 403)
+  const conv = JSON.parse((await call('POST', '/api/conversations', JSON_TYPE, JSON.stringify({ cwd: bin }))).body)
+  assert.equal((await call('POST', `/api/conversations/${conv.id}/folder`, JSON_TYPE, '{}')).code, 200); assert.equal(readFileSync(log, 'utf8'), `-a|Finder|${bin}|`)
 })

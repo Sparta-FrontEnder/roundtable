@@ -79,9 +79,13 @@ The bundled **Mockup to Figma** example asks GPT to make a mockup, pauses for ap
 | Activity | Claude may show a reasoning summary. GPT can show progress updates. Availability depends on the CLI. |
 | Calls | Two assistants discussing a question for 2–5 rounds with refinement enabled can use 8–16 calls. Check the estimate before sending. |
 
+### When an assistant needs more detail
+
+A question card can appear during a direct chat, a discussion, a follow-up or a workflow task. Choose an option, type a reply or attach a file, then select **Continue**. Select **Skip and let the assistant decide** to proceed without more input. For image generation, request changes after the image appears.
+
 ### Files and tools
 
-- **Project folder.** Choose the folder before starting a chat. Assistants can read it. Direct chats and workflow tasks can optionally edit files. With no folder selected, the workspace is `data/workspace/`. Claude can edit files, while GPT can also run sandboxed commands. Council discussions do not edit project files.
+- **Project folder.** Choose the folder before starting a chat: **Choose folder** opens the macOS picker, where you can also create a new one. Once a chat has started, click the project path to open it in Finder. Assistants can read it. Direct chats and workflow tasks can optionally edit files. With no folder selected, the workspace is `data/workspace/`. Claude can edit files, while GPT can also run sandboxed commands. Council discussions do not edit project files.
 - **Attachments.** Use **Attach**, drag a file, paste a screenshot or enter a path. For folders, enter the path. Images, PDFs, Word, modern Excel, PowerPoint, text and code are supported up to 50 MB per file. Scanned PDFs use up to 10 pages. Some conversions, including iPhone photos and legacy Word, require macOS. Legacy `.xls`, audio and video are unsupported.
 - **Connected tools.** Connect a service in [Claude](https://claude.ai/customize/connectors) or [ChatGPT](https://chatgpt.com/apps), then open **Tools → Connect Gmail or other services → Check again**. Select only the tools needed. For connected account services, Claude asks before sending or changing anything. GPT has read-only access.
 - **Chrome.** Only Claude supports browser control here. It requires the Claude Chrome extension. Review each request before selecting **Allow once**. Only one task can use Chrome at a time.

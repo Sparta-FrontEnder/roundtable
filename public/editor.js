@@ -182,7 +182,7 @@ export function createEditor(root, deps) {
   function live() {
     if (!flow || root.hidden) return
     const t = turn()
-    // 有任务要用网页：自动打开对话框，让用户看到
+    // 有任务要问用户、要用网页：自动打开对话框，让用户看到
     for (const s of t?.steps ?? []) for (const a of s.asks ?? []) if (!seenAsks.has(a.id)) { seenAsks.add(a.id); selected = s.id; showPanel() }
     for (const el of nodesEl.children) {
       const s = t?.steps.find(s => s.id === el.dataset.node)
@@ -191,7 +191,7 @@ export function createEditor(root, deps) {
       const box = el.querySelector('.live')
       const peek = s?.status === 'error' ? statusText(s.error) : s?.text
       const html = !s ? '' : `<div class="top"><div class="who ${s.status}">${deps.status(s)}</div>${
-        s.text || s.error || s.history || s.asks?.length || s.trace?.length ? `<button type="button" data-show>${s.asks?.length ? tr('查看请求') : s.status === 'waiting' ? tr('查看并确认') : s.status === 'running' ? tr('看过程') : tr('看结果')}</button>` : ''}</div>${
+        s.text || s.error || s.history || s.asks?.length || s.trace?.length ? `<button type="button" data-show>${s.asks?.length ? (s.asks.some(a => a.questions) ? tr('去回答') : tr('查看请求')) : s.status === 'waiting' ? tr('查看并确认') : s.status === 'running' ? tr('看过程') : tr('看结果')}</button>` : ''}</div>${
         s.files?.length ? deps.thumbs(s.files) : peek ? `<p class="peek ${s.status === 'error' ? 'error' : ''}">${esc(peek.replace(/[*#`>|]/g, '').replace(/\s+/g, ' ').slice(0, 80))}</p>` : ''}`
       if (box._html !== html) { box._html = html; box.innerHTML = html }
     }

@@ -59,6 +59,7 @@ const busy = () => conv?.turns.at(-1)?.status === 'running' || Boolean(conv?.tur
 const dot = id => `<i class="dot ${esc(id)}"></i>`
 const clock = ms => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} ${tr('秒')}` : `${Math.floor(s / 60)} ${tr('分')} ${s % 60} ${tr('秒')}` }
 function status(s) {
+  if (s.status === 'running' && s.asks?.some(a => a.questions)) return `<span class="ask">${tr('等你回答')}</span>`
   if (s.status === 'running') return `<span>${esc(statusText(s.progress) || tr('正在想'))}</span><span data-since="${s.startedAt}">${clock(Date.now() - s.startedAt)}</span>`
   if (s.status === 'pending') return `<span>${tr('等待中')}</span>`
   if (s.status === 'cancelled') return `<span>${tr('已取消')}</span>`
@@ -71,19 +72,27 @@ const pics = (files, small) => files?.length ? `<div class="pics${small ? ' smal
   return `<button type="button" data-view="${src}" aria-label="${tr('放大图片')}"><img src="${src}" alt="${tr('生成的图片')}"></button>`
 }).join('')}</div>` : ''
 const notes = s => `${s.error && s.status !== 'cancelled' ? `<p class="error">${esc(statusText(s.error))}</p>` : ''}${(s.warnings ?? []).map(w => `<p class="hint">${esc(statusText(w))}</p>`).join('')}`
-const renderAsks = s => s.status !== 'running' ? '' : (s.asks ?? []).map(a => `<div class="consent"><b>${esc(provider(s.provider).name)} ${a.app ? `${tr('想在你的')} ${esc(a.app)} ${tr('里做这件事')}` : tr('想用你的 Chrome')}</b>
+// AI 做到一半缺信息，在这里直接填
+const renderQuestions = (s, a) => `<div class="consent inquiry" data-k="${esc(a.id)}" data-inquiry="${esc(a.id)}" data-drop="${esc(a.id)}"><b>${esc(provider(s.provider).name)} ${tr('需要你补充')}</b>
+  ${a.questions.map((q, i) => `<div class="inquiry-item"><label for="${esc(a.id)}-${i}">${esc(q.question)}</label>${q.why ? `<p class="hint">${esc(q.why)}</p>` : ''}
+  ${q.options.length ? `<div class="options-row">${q.options.map(o => `<button type="button" data-option="${esc(o)}">${esc(o)}</button>`).join('')}</div>` : ''}
+  <input type="text" id="${esc(a.id)}-${i}" data-k="${esc(a.id)}-${i}" data-attach="${esc(a.id)}" placeholder="${q.options.length ? tr('点上面的选项，或者自己写') : tr('写在这里')}" autocomplete="off"></div>`).join('')}
+  ${attach.tray(a.id)}<div class="row"><button type="button" class="primary" data-inquire="send">${tr('填好了，继续')}</button>${attach.button(a.id)}<button type="button" data-inquire="skip">${tr('跳过，让它自己判断')}</button></div></div>`
+const renderAsks = s => s.status !== 'running' ? '' : (s.asks ?? []).map(a => a.questions ? renderQuestions(s, a) : `<div class="consent"><b>${esc(provider(s.provider).name)} ${a.app ? `${tr('想在你的')} ${esc(a.app)} ${tr('里做这件事')}` : tr('想用你的 Chrome')}</b>
   ${a.page ? `<p class="hint">${tr('最近打开的网址：')}${esc(a.page)}</p>` : ''}<ol>${a.steps.map(x => `<li>${esc(x)}</li>`).join('')}</ol>
   <div class="row"><button type="button" class="primary" data-answer="yes" data-ask="${esc(a.id)}">${tr('同意这一次')}</button><button type="button" data-answer="no" data-ask="${esc(a.id)}">${tr('不同意')}</button></div></div>`).join('')
 // 思考和动作。进行中直接显示，做完收成一行
 function renderTrace(s) {
-  const live = s.status === 'running', list = s.trace ?? []
+  const live = s.status === 'running'
+  // 提问用的格式不给用户看，问题会显示成填写框
+  const list = (s.trace ?? []).map(x => x.kind === 'say' ? { ...x, text: x.text.replace(/<ask_user>[\s\S]*$/, '') } : x).filter(x => x.text.trim())
   if (!list.length) return ''
   const items = list.map(x => x.kind === 'do' ? `<p class="do">${esc(statusText(x.text))}</p>` : x.kind === 'note' ? `<p class="note">${esc(statusText(x.text))}</p>` : `<div class="md ${x.kind}">${markdown(x.text)}</div>`).join('')
   return live ? `<div class="trace">${items}</div>` : `<details class="past"><summary>${tr('思考过程')}</summary><div class="trace">${items}</div></details>${list.filter(x => x.kind === 'note').map(x => `<p class="hint">${esc(statusText(x.text))}</p>`).join('')}`
 }
 // 占了多少窗口，到 85% 会自动压缩
 const meter = s => s.usage ? `<span class="meter" title="${tr('这家 AI 的对话已用')} ${Math.round(s.usage.used / 1000)}${tr('k，共')} ${Math.round(s.usage.window / 1000)}${tr('k。到 85% 会自动压缩，然后接着做')}">${tr('对话已用')} ${Math.max(1, Math.round(s.usage.used / s.usage.window * 100))}%</span>` : ''
-const bodyOf = s => `${renderAsks(s)}${renderTrace(s)}${pics(s.files)}${s.text && ['done', 'waiting'].includes(s.status) ? `<div class="md">${markdown(s.text)}</div>` : ''}${notes(s)}`
+const bodyOf = (s, asks = true) => `${asks ? renderAsks(s) : ''}${renderTrace(s)}${pics(s.files)}${s.text && ['done', 'waiting'].includes(s.status) ? `<div class="md">${markdown(s.text)}</div>` : ''}${notes(s)}`
 const who = (s, extra = '') => `<div class="who ${s.status}">${dot(s.provider)}<b>${esc(provider(s.provider).name)}</b>${s.effort ? `<span>${esc(tuneLabel(s.provider, s))}</span>` : ''}${extra}${status(s)}${meter(s)}</div>`
 const retry = t => ['error', 'cancelled'].includes(t.status) ? `<div class="row"><button type="button" data-act="retry">${tr('重试')}</button></div>` : ''
 
@@ -95,7 +104,7 @@ const named = (t, text) => String(text).replace(/(^|[^A-Za-z0-9])([A-J])(?![A-Za
 
 function renderMerge(t) {
   const r = t.merge.result
-  const section = (title, items) => `<section><h3>${title}</h3>${items.length ? `<ul>${items.join('')}</ul>` : `<p class="hint">${tr('没有')}</p>`}</section>`
+  const section = (title, items) => items.length ? `<section><h3>${title}</h3><ul>${items.join('')}</ul></section>` : ''
   const splits = r.disagreements.map((d, i) => {
     const chosen = t.decisions?.[i]
     const custom = chosen && !d.positions.some(p => p.view === chosen)
@@ -105,8 +114,8 @@ function renderMerge(t) {
   }).join('')
   const left = r.disagreements.length - Object.keys(t.decisions ?? {}).length
   return `<div class="merge">
-    <section class="advice"><h3>${tr('最终建议')}</h3><p class="summary">${esc(named(t, r.summary))}</p></section>
-    ${r.disagreements.length ? `<section class="split"><h3>${english ? (left ? `${left} open decision${left === 1 ? '' : 's'}` : 'Decisions saved') : `分歧，${left ? `还有 ${left} 个等你拍板` : '都已拍板'}`}</h3>${splits}</section>` : section(tr('分歧'), [])}
+    <section class="advice"><h3>${tr('最终建议')}</h3><div class="md summary">${markdown(named(t, r.summary))}</div></section>
+    ${r.disagreements.length ? `<section class="split"><h3>${english ? (left ? `${left} open decision${left === 1 ? '' : 's'}` : 'Decisions saved') : `分歧，${left ? `还有 ${left} 个等你拍板` : '都已拍板'}`}</h3>${splits}</section>` : ''}
     ${section(tr('共识'), r.consensus.map(c => `<li>${esc(named(t, c))}</li>`))}
     ${section(tr('补充'), r.supplements.map(s => `<li>${esc(named(t, s.point))} <span class="from">${esc(named(t, s.from))}</span></li>`))}
   </div>`
@@ -133,13 +142,13 @@ function renderPane(t, m) {
   const past = rounds.map((r, i) => {
     const a = r.answers.find(a => a.label === m.label), latest = i === rounds.length - 1 && !chats.length
     const title = t.max > 1 ? `${tr('第')} ${i + 1}${english ? '' : ' 轮'}` : tr('回答')
-    return latest ? `${t.max > 1 ? `<p class="round">${title}</p>` : ''}${bodyOf(a)}` : `<details data-k="${key}-${i}"><summary>${title}</summary>${bodyOf(a)}</details>`
+    return latest ? `${t.max > 1 ? `<p class="round">${title}</p>` : ''}${bodyOf(a, false)}` : `<details data-k="${key}-${i}"><summary>${title}</summary>${bodyOf(a)}</details>`
   }).join('')
-  const talk = chats.map(a => `<p class="mine">${esc(a.question)}</p>${chips(a.given)}${bodyOf(a)}`).join('')
+  const talk = chats.map(a => `<p class="mine">${esc(a.question)}</p>${chips(a.given)}${bodyOf(a, false)}`).join('')
   // 总结出来之后换一个 key，于是自动收起；用户自己打开的会保持打开
   return `<details class="pane" data-k="${key}-pane-${done ? 'done' : 'live'}" ${done ? '' : 'open'}>
     <summary>${who({ ...now, provider: m.provider })}</summary>
-    <div class="pane-body" data-stick>${past}${talk}</div>
+    <div class="pane-body" data-stick>${past}${talk}</div>${renderAsks(now)}
     ${done ? `<div class="pane-ask">${withFiles(`${key}-ask`, pick => `<input type="text" data-k="${key}-ask" data-attach="${key}-ask" data-chat placeholder="${tr('接着问')} ${esc(provider(m.provider).name)}" aria-label="${tr('接着问')} ${esc(provider(m.provider).name)}">${pick}<button type="button" data-act="chat" data-member="${m.label}" ${talking ? 'disabled' : ''}>${tr('发送')}</button>`)}</div>` : ''}
   </details>`
 }
@@ -153,6 +162,8 @@ function renderCouncil(t) {
 
   const host = t.merge.status !== 'pending' ? { ...t.merge, progress: tr('正在总结') }
     : { provider: t.chair, status: t.status === 'running' ? 'running' : 'cancelled', startedAt: last?.check.startedAt ?? last?.answers[0].startedAt, progress: last?.check.status === 'running' ? `${tr('第')} ${rounds.length} ${tr('轮说完了，正在交换意见')}` : `${tr('正在听第')} ${rounds.length || 1} ${tr('轮（最少')} ${t.min} ${tr('轮，最多')} ${t.max} ${tr('轮）')}` }
+  const wait = last?.answers.filter(a => a.asks?.length)
+  if (wait?.length) host.progress = `${wait.map(a => provider(a.provider).name).join(english ? ', ' : '、')} ${tr('在等你回答')}`
   const log = rounds.filter(r => r.check.result).map((r, i) => `<li><b>${tr('第')} ${i + 1}${english ? '' : ' 轮'}</b>　${esc(named(t, r.check.result.note))}${r.check.result.focus.length && rounds[i + 1] ? `<br><span class="hint">${tr('请大家回应：')}${esc(named(t, r.check.result.focus.join(english ? ' · ' : '；')))}</span>` : ''}</li>`).join('')
   const progress = log && (done ? `<details data-k="${t.id}-log"><summary>${english ? `Discussion log (${rounds.length})` : `每轮进展（共 ${rounds.length} 轮）`}</summary><ol class="log">${log}</ol></details>` : `<ol class="log">${log}</ol>`)
   const brief = t.brief ? `<details data-k="${t.id}-brief"><summary>${tr('和主持人的梳理')}</summary>${renderBrief(t)}</details>` : ''
@@ -236,7 +247,9 @@ function replace(el, html) {
 }
 const atEnd = n => n.scrollHeight - n.scrollTop - n.clientHeight < 40
 
-const renderKeys = t => [`${t.id}-brief`, ...(t.members ?? []).map(m => `${t.id}-${m.label}-ask`), ...(t.steps ?? []).map(s => `${t.id}-${s.id}-fb`)]
+const slotsOf = t => [...(t.answers ?? []), ...(t.rounds ?? []).flatMap(r => r.answers), ...(t.steps ?? []), ...Object.values(t.chats ?? {}).flat()]
+const asksOf = t => slotsOf(t).filter(s => s.status === 'running').flatMap(s => s.asks ?? [])
+const renderKeys = t => [...asksOf(t).map(a => a.id), `${t.id}-brief`, ...(t.members ?? []).map(m => `${t.id}-${m.label}-ask`), ...(t.steps ?? []).map(s => `${t.id}-${s.id}-fb`)]
 function render() {
   const turns = conv?.turns ?? []
   const bottom = atEnd(scroll), lastTurn = turns.at(-1)
@@ -246,8 +259,8 @@ function render() {
   // 和主持人梳理时，直接在主持人那里回答，免得在这里打字变成新问题
   $('#composer').hidden = Boolean(editor.flowId) || (lastTurn?.mode === 'council' && lastTurn.phase === 'brief' && lastTurn.status === 'waiting')
   $('#title').textContent = editor.flowId ? tr('流程画布') : conv?.title ?? tr('会议室')
-  const asking = turns.at(-1)?.status === 'running' && [...(turns.at(-1).answers ?? []), ...(turns.at(-1).steps ?? [])].some(s => s.asks?.length)
-  document.title = asking ? tr('等你同意 · Roundtable') : conv?.title ? `${conv.title} · Roundtable` : 'Roundtable'
+  const asking = turns.flatMap(asksOf)
+  document.title = asking.length ? `${asking.some(a => a.questions) ? tr('等你回答') : tr('等你同意')} · Roundtable` : conv?.title ? `${conv.title} · Roundtable` : 'Roundtable'
   if (!turns.length) {
     if (!turnsEl.querySelector('.empty')) { turnsEl.innerHTML = '<div class="empty"></div>'; renderOptions() }
   } else {
@@ -271,13 +284,39 @@ function render() {
   renderSend()
   editor.live()
   if (bottom) scroll.scrollTop = scroll.scrollHeight
+  // 新来的问题要让用户看见：展开所在的聊天框，滚过去
+  if (!scroll.hidden) for (const a of asking) if (a.questions && !shown.has(a.id)) {
+    const el = turnsEl.querySelector(`[data-inquiry="${a.id}"]`)
+    if (!el) continue
+    shown.add(a.id)
+    for (let d = el.closest('details'); d; d = d.parentElement.closest('details')) d.open = true
+    el.scrollIntoView({ block: 'nearest' })
+  }
 }
+const shown = new Set()
 
 function renderFolder() {
   const el = $('#folder')
-  if (conv) el.textContent = conv.cwd.includes('/data/workspace') ? tr('没有指定项目文件夹') : `${tr('项目：')}${conv.cwd}`
-  else if (!el.querySelector('input')) el.innerHTML = `<input id="cwd" aria-label="${tr('项目文件夹')}" placeholder="${tr('项目文件夹的完整路径（可选）')}" value="${esc(prefs.cwd ?? '')}">`
+  if (!conv) {
+    if (!el.querySelector('input')) el.innerHTML = `<button type="button" data-folder="pick" title="${tr('选一个文件夹，也可以新建')}">${tr('选择文件夹')}</button><input id="cwd" aria-label="${tr('项目文件夹')}" placeholder="${tr('项目文件夹的完整路径（可选）')}" value="${esc(prefs.cwd ?? '')}">`
+    return
+  }
+  const label = conv.cwd.includes('/data/workspace') ? tr('没有指定项目文件夹') : `${tr('项目：')}${conv.cwd}`
+  if (el.firstChild?.dataset?.folder !== 'open') el.innerHTML = `<button type="button" data-folder="open" title="${tr('在访达中打开')}"></button>`
+  if (el.firstChild.textContent !== label) el.firstChild.textContent = label
 }
+$('#folder').addEventListener('click', e => {
+  const b = e.target.closest('[data-folder]')
+  if (!b) return
+  if (b.dataset.folder === 'open') return attempt(() => api(`/api/conversations/${conv.id}/folder`, {}))
+  attempt(async () => {
+    b.disabled = true; b.textContent = tr('请在弹出的窗口里选')
+    try {
+      const { path } = await api('/api/folder', { start: $('#cwd').value.trim(), english })
+      if (path && $('#cwd')) { $('#cwd').value = prefs.cwd = path; savePrefs(); textEl.focus() }
+    } finally { b.disabled = false; b.textContent = tr('选择文件夹') }
+  })
+})
 function renderSend() {
   const b = $('#send')
   b.textContent = busy() ? tr('停止') : tr('发送')
@@ -568,11 +607,24 @@ async function sendRow(b, body, field) {
     try { await api(path, { ...body, [field]: text, files: files.ids }) } catch (err) { put(text); files.put(); throw err }
   })
 }
+async function sendAnswers(form, skip) {
+  const key = form.dataset.inquiry, inputs = [...form.querySelectorAll('input')], answers = inputs.map(n => n.value)
+  const path = `/api/conversations/${conv.id}/turns/${form.closest('[data-turn]').dataset.turn}`, body = { type: 'answer', ask: key }
+  await attempt(async () => {
+    if (skip) return api(path, { ...body, skip })
+    await attach.settle(key, answers.join('\n'))
+    if (!answers.some(a => a.trim()) && !attach.has(key)) return inputs[0].focus()
+    const files = attach.take(key)
+    try { await api(path, { ...body, answers, files: files.ids }) } catch (err) { files.put(); throw err }
+  })
+}
 const act = (el, body) => attempt(() => api(`/api/conversations/${conv.id}/turns/${el.closest('[data-turn]').dataset.turn}`, body))
 $('main').addEventListener('click', e => {
   const b = e.target.closest('button')
   if (!b) return
   if (b.dataset.answer) { b.closest('.consent').querySelectorAll('button').forEach(x => { x.disabled = true }); return act(b, { type: 'answer', ask: b.dataset.ask, yes: b.dataset.answer === 'yes' }) }
+  if (b.dataset.option) { const input = b.closest('.inquiry-item').querySelector('input'); input.value = b.dataset.option; return input.focus() }
+  if (b.dataset.inquire) return sendAnswers(b.closest('[data-inquiry]'), b.dataset.inquire === 'skip')
   if (b.dataset.view) { $('#viewer img').src = b.dataset.view; $('#viewer').showModal() }
   if (b.dataset.own) act(b, { type: 'decide', index: Number(b.dataset.own), choice: b.previousElementSibling.value })
   if (b.dataset.act === 'revise') sendRow(b, { type: 'revise', step: stepOf(b) }, 'feedback')
@@ -590,7 +642,13 @@ turnsEl.addEventListener('change', e => {
   act(e.target, { type: 'decide', index, choice: turn.merge.result.disagreements[index].positions[e.target.value].view })
 })
 $('main').addEventListener('keydown', e => {
-  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229 || !e.target.matches('.row input[type=text]')) return
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return
+  const form = e.target.matches('input') && e.target.closest('[data-inquiry]')
+  if (form) { // 还有下一个问题就跳过去，最后一个才提交
+    const inputs = [...form.querySelectorAll('input')], next = inputs[inputs.indexOf(e.target) + 1]
+    return next ? next.focus() : sendAnswers(form)
+  }
+  if (!e.target.matches('.row input[type=text]')) return
   e.target.closest('.row').querySelector('[data-own], [data-act=revise], [data-act=brief], [data-act=chat]')?.click()
 })
 $('#viewer').addEventListener('click', () => $('#viewer').close())

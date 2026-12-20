@@ -43,5 +43,6 @@ if (args.includes('--json-schema')) {
     },
   }
   out({ ...base, result: '', structured_output: { ...reply[Object.keys(reply).find(k => keys.includes(k))](), _prompt: prompt, _args: args } })
-} else out({ ...base, result: `${said}[压缩线 ${process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE}] claude收到[${args.join(' ')}] ${prompt}` })
+} else if ((prompt.includes('NEEDASK') && !prompt.includes('用户的回答')) || (args.includes('--resume') && prompt.includes('再问我'))) out({ ...base, result: '<ask_user>{"questions":[{"question":"预算多少？","why":"决定买哪款","options":["500 元","1000 元"]},{"question":"几个人用？","why":"","options":[]}]}</ask_user>' })
+else out({ ...base, result: `${said}[压缩线 ${process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE}] claude收到[${args.join(' ')}] ${prompt}` })
 out({ type: 'system', subtype: 'task_summary' })

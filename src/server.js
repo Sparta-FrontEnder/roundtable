@@ -7,6 +7,7 @@ import { adapters } from './adapters/index.js'
 import { act, cancel, isBusy, send } from './engine.js'
 import { fromPath, fromUpload, imagePath } from './files.js'
 import { createFlow, deleteFlow, listFlows, saveFlow } from './flows.js'
+import { pickFolder, showFolder } from './folder.js'
 import { killAll } from './proc.js'
 import * as store from './store.js'
 import { BadRequest } from './store.js'
@@ -88,13 +89,18 @@ async function handle(req, res) {
   if (route === 'POST /api/flows') return json(res, await createFlow(await body(req)))
   const fl = req.method === 'POST' && pathname.match(/^\/api\/flows\/([\w-]{1,64})(\/delete)?$/)
   if (fl) return json(res, fl[2] ? (await deleteFlow(fl[1]), {}) : await saveFlow(fl[1], await body(req)))
+  if (route === 'POST /api/folder') {
+    const { start, english } = await body(req), gone = new AbortController()
+    res.on('close', () => gone.abort()) // 网页关了，选择窗口也收掉
+    return json(res, { path: await pickFolder({ start: start && await checkDir(start).catch(() => ''), english: english === true, signal: gone.signal }) })
+  }
   if (route === 'GET /api/conversations') return json(res, store.list())
   if (route === 'POST /api/conversations') return json(res, store.create(await checkDir((await body(req)).cwd)))
 
   const img = pathname.match(/^\/files\/([\w-]+)\/([\w-]+\.\w+)$/)
   if (img && req.method === 'GET') return file(res, join(store.filesDir(img[1]), img[2]))
 
-  const m = pathname.match(/^\/api\/conversations\/([\w-]+)(?:\/(events|messages|cancel|delete|turns\/([\w-]+)))?$/)
+  const m = pathname.match(/^\/api\/conversations\/([\w-]+)(?:\/(events|messages|cancel|delete|folder|turns\/([\w-]+)))?$/)
   const conv = m && store.get(m[1])
   if (!conv) return json(res, { error: '没有这个对话' }, 404)
   const sub = m[3] ? 'turn' : m[2]
@@ -109,6 +115,7 @@ async function handle(req, res) {
     return
   }
   if (req.method === 'POST' && sub === 'messages') return json(res, { id: (await send(conv, await body(req))).id })
+  if (req.method === 'POST' && sub === 'folder') { await showFolder(conv.cwd); return json(res, {}) }
   if (req.method === 'POST' && sub === 'cancel') { cancel(conv.id); return json(res, {}) }
   if (req.method === 'POST' && sub === 'delete') {
     cancel(conv.id) // 还在跑就先停下
