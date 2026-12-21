@@ -14,7 +14,7 @@ const bin = mkdtempSync(join(tmpdir(), 'roundtable-bin-')), log = join(bin, 'log
 writeFileSync(join(bin, 'osascript'), `#!/bin/sh\nprintf '%s|' "$@" > '${log}'\nsleep 0.3\n[ -f '${bin}/cancel' ] || echo '/tmp/新 项目/'\n`, { mode: 0o755 })
 writeFileSync(join(bin, 'open'), `#!/bin/sh\nprintf '%s|' "$@" > '${log}'\n`, { mode: 0o755 })
 const child = spawn(process.execPath, [join(import.meta.dirname, '../src/server.js')], {
-  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PORT: port, ROUNDTABLE_DATA: mkdtempSync(join(tmpdir(), 'roundtable-web-')) }, stdio: ['ignore', 'pipe', 'inherit'],
+  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PORT: port, ROUNDTABLE_PROJECTS: join(bin, 'projects'), ROUNDTABLE_DATA: mkdtempSync(join(tmpdir(), 'roundtable-web-')) }, stdio: ['ignore', 'pipe', 'inherit'],
 })
 after(() => child.kill())
 await new Promise(r => child.stdout.once('data', r))
@@ -77,4 +77,25 @@ test('服务器：弹窗选文件夹、在访达里打开', { skip: process.plat
   assert.equal((await call('POST', '/api/folder', { ...JSON_TYPE, origin: 'http://evil.com' }, '{}')).code, 403)
   const conv = JSON.parse((await call('POST', '/api/conversations', JSON_TYPE, JSON.stringify({ cwd: bin }))).body)
   assert.equal((await call('POST', `/api/conversations/${conv.id}/folder`, JSON_TYPE, '{}')).code, 200); assert.equal(readFileSync(log, 'utf8'), `-a|Finder|${bin}|`)
+})
+
+test('流程画布：新建立即分配对话和目录，不允许用旧对话跨画布发送', async () => {
+  const post = (path, data = {}) => call('POST', path, JSON_TYPE, JSON.stringify(data))
+  const make = async () => JSON.parse((await post('/api/flows', { name: '同名' })).body).id
+  const [a, b] = await Promise.all([make(), make()])
+  const chats = JSON.parse((await call('GET', '/api/conversations')).body)
+  const first = chats.find(c => c.flowId === a), second = chats.find(c => c.flowId === b)
+  assert.notEqual(first.id, second.id)
+  assert.notEqual(first.cwd, second.cwd)
+  const open = async (id, data) => JSON.parse((await post('/api/flows/' + id + '/workspace', data)).body).conversation
+  assert.equal((await open(a, { conversationId: second.id })).id, first.id)
+  const msg = '/api/conversations/' + first.id + '/messages'
+  assert.equal((await post(msg, { mode: 'pipeline', pipeline: b })).code, 400)
+  assert.equal((await post(msg, { mode: 'single', provider: 'codex', text: 'x' })).code, 400)
+  const next = await open(a, { fresh: true })
+  assert.notEqual(next.id, first.id)
+  assert.notEqual(next.cwd, first.cwd)
+  assert.equal((await open(a)).id, next.id)
+  assert.equal((await open(a, { conversationId: first.id })).id, first.id)
+  assert.equal((await post('/api/conversations/' + next.id + '/cwd', { cwd: second.cwd })).code, 400)
 })

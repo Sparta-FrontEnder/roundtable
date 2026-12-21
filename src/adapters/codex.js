@@ -1,6 +1,6 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { COMPACT_AT, failure, findBinary, parseJson, runProcess, sourceOf } from '../proc.js'
 
 const model = 'gpt-6.3-astra'
@@ -98,7 +98,7 @@ async function listImages(id) {
 // 只对这一次运行放行，不改用户的 config.toml。没放行的 MCP 调用会被拒绝
 // 账号里的应用默认全开，所以先全关，再开选中的。writes：改动要先问，而后台里问不了，等于只能查看
 export function configArgs(req, window) {
-  const c = ['model_provider="openai"', `sandbox_mode="${req.access === 'write' ? 'workspace-write' : 'read-only'}"`, 'approval_policy="never"', 'apps._default.enabled=false']
+  const c = ['model_provider="openai"', `sandbox_mode="${req.access === 'write' ? 'workspace-write' : 'read-only'}"`, `approval_policy="${req.access === 'write' && req.onFolder && !req.exec ? 'on-request' : 'never'}"`, 'apps._default.enabled=false']
   for (const s of req.mcpServers ?? []) {
     if (s.startsWith(APP)) c.push(`apps.${s.slice(APP.length)}.enabled=true`, `apps.${s.slice(APP.length)}.default_tools_approval_mode="writes"`)
     else c.push(`mcp_servers.${s}.default_tools_approval_mode="approve"`)
@@ -114,6 +114,7 @@ export function configArgs(req, window) {
 export function buildArgs(req, schemaPath, window) {
   const args = ['exec']
   if (req.sessionId) args.push('resume')
+  else if (req.ephemeral) args.push('--ephemeral')
   if (!req.mcpServers?.length) args.push('--ignore-user-config')
   // resume 没有 -s 参数，所以统一用 -c
   args.push('--json', '--skip-git-repo-check', ...configArgs(req, window).flatMap(c => ['-c', c]), '-m', model)
@@ -131,6 +132,29 @@ const didOf = item => ({
   mcpToolCall: `使用 ${item.server === 'codex_apps' ? String(item.tool).replace('.', ' · ') : `${item.server} · ${item.tool}`}`,
 })[item.type]
 const doingOf = item => ({ imageGeneration: '正在画图', webSearch: '正在搜索', commandExecution: '正在处理文件', fileChange: '正在改文件', mcpToolCall: `正在用 ${item.server} · ${item.tool}` })[item.type]
+// 改项目文件夹外面的文件、在沙箱外运行命令：可以改文件的任务先问用户，
+// 允许一次 → accept，这次会话都允许 → acceptForSession，拒绝 → decline
+const DECISION = { once: 'accept', session: 'acceptForSession' }
+const within = (path, dir) => `${path}/`.startsWith(`${dir.replace(/\/+$/, '')}/`)
+async function approve(req, m, changes, ok) {
+  if (m.method === 'item/fileChange/requestApproval') {
+    const files = (changes.get(m.params.itemId) ?? []).map(f => resolve(req.cwd ?? '/', f))
+    const outside = files.filter(f => !req.cwd || !within(f, req.cwd))
+    if (files.length && !outside.length) return 'accept'
+    if (outside.length && outside.every(f => req.granted?.(f))) return 'acceptForSession'
+    // 同一次改动有时会连着来两次请求，刚同意过的不再问
+    if (outside.length && outside.every(f => ok.has(f))) return 'accept'
+    const folder = m.params.grantRoot ?? (outside.length ? dirname(outside[0]) : undefined)
+    if (!folder) return 'decline'
+    const choice = await req.onFolder?.({ folder, path: outside.join('\n') || folder, action: 'edit', reason: m.params.reason ?? undefined }).catch(() => 'deny')
+    if (DECISION[choice]) outside.forEach(f => ok.add(f))
+    return DECISION[choice] ?? 'decline'
+  }
+  const command = Array.isArray(m.params.command) ? m.params.command.join(' ') : String(m.params.command ?? '')
+  const choice = await req.onFolder?.({ command, where: m.params.cwd ?? req.cwd, reason: m.params.reason ?? undefined, action: 'command' }).catch(() => 'deny')
+  return DECISION[choice] ?? 'decline'
+}
+
 // 后台里没人能点同意，这些请求一律拒绝
 const refuse = {
   'mcpServer/elicitation/request': { action: 'decline' },
@@ -149,7 +173,8 @@ async function serve(path, req, prompt, window, mcp) {
   const send = o => stdin.writable && stdin.write(line(o))
   const finish = () => stdin.end() // 关掉输入它就退出
   const fail = m => { out.error ||= m?.message || 'Codex 运行失败'; finish() }
-  const thread = { model, cwd: req.cwd, sandbox, approvalPolicy: 'never' }
+  const ask = req.access === 'write' && Boolean(req.onFolder), changes = new Map(), ok = new Set()
+  const thread = { model, cwd: req.cwd, sandbox, approvalPolicy: ask ? 'on-request' : 'never' }
   const input = [{ type: 'text', text: prompt, text_elements: [] }, ...(req.images ?? []).map(p => ({ type: 'localImage', path: p }))]
   const off = mcp.filter(name => !req.mcpServers?.includes(name)).map(name => `mcp_servers.${name}.enabled=false`)
   const plugins = (req.mcpServers ?? []).some(name => !name.startsWith(APP) && !mcp.includes(name)) ? [] : ['--disable', 'plugins']
@@ -161,11 +186,16 @@ async function serve(path, req, prompt, window, mcp) {
     onLine: l => {
       const m = parseJson(l)
       if (!m) return
+      if (ask && m.id !== undefined && ['item/fileChange/requestApproval', 'item/commandExecution/requestApproval'].includes(m.method)) {
+        approve(req, m, changes, ok).then(decision => send({ id: m.id, result: { decision } }))
+        return
+      }
       if (m.method && m.id !== undefined) return send(refuse[m.method] ? { id: m.id, result: refuse[m.method] } : { id: m.id, error: { code: -32601, message: '后台运行，没法回应这个请求' } })
       if (m.id === 1) {
         if (m.error) return fail(m.error)
         send({ method: 'initialized' })
-        return send(req.sessionId ? { id: 2, method: 'thread/resume', params: { threadId: req.sessionId, excludeTurns: true, ...thread } } : { id: 2, method: 'thread/start', params: thread })
+        if (req.sessionId) return send({ id: 2, method: 'thread/resume', params: { threadId: req.sessionId, excludeTurns: true, ...thread } })
+        return send({ id: 2, method: 'thread/start', params: { ...thread, ephemeral: Boolean(req.ephemeral) } })
       }
       if (m.id === 2) {
         if (m.error || !m.result?.thread?.id) return fail(m.error)
@@ -177,6 +207,7 @@ async function serve(path, req, prompt, window, mcp) {
       const p = m.params ?? {}, item = p.item ?? {}
       switch (m.method) {
         case 'item/started':
+          if (item.type === 'fileChange') changes.set(item.id, (item.changes ?? []).map(c => c.path))
           if (item.type === 'agentMessage') { draft = ''; if (!req.schema) req.onTrace?.('say', '') }
           else if (item.type === 'reasoning') req.onTrace?.('think', '')
           else if (doingOf(item)) req.onProgress?.(doingOf(item))
@@ -218,6 +249,45 @@ async function serve(path, req, prompt, window, mcp) {
   return out
 }
 
+// 用官方接口管理本应用新建的任务线程。单独启动，任务取消后也能收尾。
+// 不扫描历史、不根据标题匹配。旧的会话 ID 只按原样续聊。
+async function manageThread(path, method, params) {
+  const line = o => JSON.stringify(o) + '\n'
+  let stdin, ok = false
+  await runProcess({
+    bin: path, args: ['app-server', '--disable', 'plugins'], env: accountEnv, timeoutMs: 6000,
+    input: line({ id: 1, method: 'initialize', params: { clientInfo: { name: 'roundtable', title: 'Roundtable', version: '0.1.0' } } }),
+    onStart: s => { stdin = s },
+    onLine: l => {
+      const m = parseJson(l)
+      if (m?.id === 1 && !m.error) stdin.write(line({ method: 'initialized' }) + line({ id: 2, method, params }))
+      else if (m?.id === 2 || m?.id === 1) {
+        ok = m.id === 2 && Boolean(m.result)
+        stdin.end()
+      }
+    },
+  })
+  return ok
+}
+
+async function finishThread(path, req, res) {
+  const { recent, sessionId: previous } = req
+  const { sessionId: threadId, completed } = res
+  if (!recent || !threadId || req.ephemeral) return
+  // 并行任务先完成的占一个位置，在任何 await 之前登记，避免两条都留下。
+  if (!previous && completed && !recent.primary && !req.background) {
+    recent.primary = threadId
+    if (req.threadName && !await manageThread(path, 'thread/name/set', { threadId, name: req.threadName })) return 'Codex 未能更新主会话标题'
+    return
+  }
+  if (threadId === recent.primary || (previous && !recent.background.includes(threadId))) return
+  if (await manageThread(path, 'thread/archive', { threadId })) {
+    if (completed && !recent.background.includes(threadId)) recent.background.push(threadId)
+  } else if (completed) {
+    return 'Codex 未能归档这个子任务，它可能仍显示在「最近」里'
+  }
+}
+
 // 老办法：codex exec，要等它全部写完才有输出
 async function exec(path, req, prompt, window) {
   const out = { sessionId: req.sessionId, text: '', error: '', completed: false, blocked: false, started: true, saved: [] }
@@ -257,7 +327,7 @@ async function exec(path, req, prompt, window) {
 export default {
   id: 'codex',
   name: 'GPT',
-  capabilities: { imageOutput: true, imageInput: true, mcp: true, browser: false, reasoning },
+  capabilities: { manageRecents: true, imageOutput: true, imageInput: true, mcp: true, browser: false, reasoning },
 
   async detect({ fresh } = {}) {
     const path = bin()
@@ -288,25 +358,30 @@ export default {
     const prompt = req.image
       ? `$imagegen 用内置 image_gen 工具只生成一张图${req.sessionId ? '，在上一张图的基础上改' : ''}。不要用 CLI 备用方案，不要运行 shell 命令。画完只用一句话说明画面，不要汇报过程。\n\n${req.prompt}`
       : req.prompt + (req.narrate ? '\n\n（给出正式回答之前，先在 commentary 里分 2 到 4 次发进度说明，每次一两句话，告诉用户你正在权衡什么、倾向怎么变化。正式回答要完整独立，不要提到这些进度说明。）' : '')
+    // 仅恢复之前由 Roundtable 自动归档的子任务。若用户已经恢复，直接续聊。
+    if (req.sessionId && req.recent?.background.includes(req.sessionId)) {
+      await manageThread(path, 'thread/unarchive', { threadId: req.sessionId })
+    }
     const past = req.sessionId && await sessionInfo(req.sessionId)
     const before = new Set(await listImages(req.sessionId))
     const window = past?.window ?? lastWindow
     if (!mcpNames) await listMcp(path).catch(() => {})
     let res = await serve(path, req, prompt, window, mcpNames ?? [])
     // 旧版 Codex 没有 app-server 这套接口：还没开始就失败的，换 exec 再跑一次
-    if (!res.started && !res.proc.aborted && !res.proc.timedOut) res = await exec(path, req, prompt, window)
+    if (!res.started && !res.proc.aborted && !res.proc.timedOut) res = await exec(path, { ...req, exec: true }, prompt, window)
     const { proc, sessionId, text, error, completed, blocked } = res
+    const now = completed && !req.ephemeral && await sessionInfo(sessionId)
+    const historyWarning = await finishThread(path, req, res).catch(() => 'Codex 未能整理本次会话记录')
     if (proc.aborted || proc.timedOut || !completed) throw failure(proc, error)
     // 输出里没有图片路径：比较运行前后的文件夹，多出来的就是这次画的
     const files = [...new Set([...res.saved, ...(await listImages(sessionId)).filter(f => !before.has(f))])]
-    const now = await sessionInfo(sessionId)
     if (now?.window) lastWindow = now.window
     if (now && now.compacted > (past?.compacted ?? 0)) req.onTrace?.('note', '对话快满了，已自动压缩，接着做')
     const extra = Object.keys(req.params ?? {}).filter(k => k !== 'model')
     return {
       text, data: req.schema ? parseJson(text) : undefined, files, sessionId,
       usage: now?.window ? { used: now.used, window: now.window } : undefined,
-      warnings: [...(blocked ? ['有一步要改动外部服务里的东西。GPT 在后台没法先问你，所以没有执行，这类任务请交给 Claude'] : []),
+      warnings: [...(historyWarning ? [historyWarning] : []), ...(blocked ? ['有一步要改动外部服务里的东西。GPT 在后台没法先问你，所以没有执行，这类任务请交给 Claude'] : []),
         ...(extra.length ? [`订阅登录的 Codex 不支持这些参数，已忽略：${extra.join('、')}`] : [])],
     }
   },

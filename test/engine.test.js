@@ -1,23 +1,25 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
 const tmp = mkdtempSync(join(tmpdir(), 'roundtable-test-'))
 Object.assign(process.env, {
-  ROUNDTABLE_DATA: join(tmp, 'data'), CODEX_HOME: join(tmp, 'codex'),
+  ROUNDTABLE_DATA: join(tmp, 'data'), CODEX_HOME: join(tmp, 'codex'), ROUNDTABLE_PROJECTS: join(tmp, 'projects'),
   ROUNDTABLE_CLAUDE_BIN: join(import.meta.dirname, 'fake-claude.mjs'),
   ROUNDTABLE_CODEX_BIN: join(import.meta.dirname, 'fake-codex.mjs'),
 })
 const store = await import('../src/store.js')
-const { act, cancel, draftOf, isBusy, MERGE_SCHEMA, questionsIn, send } = await import('../src/engine.js')
+const { act, cancel, draftOf, isBusy, memberName, MERGE_SCHEMA, questionsIn, send, setFolder } = await import('../src/engine.js')
 const { buildArgs: claudeArgs, onlyReads, default: claude } = await import('../src/adapters/claude.js')
 const { buildArgs: codexArgs, sessionInfo, default: codex } = await import('../src/adapters/codex.js')
 const { getFlow, normalize, problem, saveFlow, deleteFlow } = await import('../src/flows.js')
 await store.load()
 
-const fresh = () => store.create(store.defaultCwd)
+const project = join(tmp, 'project')
+mkdirSync(project)
+const fresh = () => store.create(project)
 async function idle(conv) {
   for (let i = 0; i < 500 && isBusy(conv.id); i++) await new Promise(r => setTimeout(r, 20))
   assert.ok(!isBusy(conv.id), '没有在限定时间内结束')
@@ -25,6 +27,41 @@ async function idle(conv) {
 async function ask(conv, body) { const t = await send(conv, body); await idle(conv); return t }
 const council = (text, extra) => ({ mode: 'council', text, participants: ['claude', 'codex'], chair: 'claude', min: 1, max: 1, ...extra })
 const of = (t, p, r = 0) => t.rounds[r].answers.find(a => a.provider === p)
+
+test('多问：同一个问题发给几个 AI（同一家可以加两次），接着问各自接着原会话，也能单独问一个', async () => {
+  const c = fresh()
+  await ask(c, { mode: 'single', provider: 'codex', text: '之前的话题' })
+  const t = await ask(c, { mode: 'multi', text: '哪个好', members: [{ provider: 'claude', model: 'sonnet' }, { provider: 'claude' }, { provider: 'codex' }, { provider: 'claude', model: 'nope' }] })
+  assert.equal(t.status, 'done'); assert.equal(t.chair, undefined); assert.equal(t.merge, undefined)
+  const [a, b, x] = t.rounds[0].answers
+  assert.deepEqual(t.rounds[0].answers.map(s => s.status), ['done', 'done', 'done', 'done'])
+  assert.match(a.text, /--model sonnet/); assert.doesNotMatch(b.text, /--model sonnet/); assert.equal(t.members[3].model, undefined, '不认识的模型不用')
+  assert.match(a.text, /之前的话题/, '新会话带上之前的对话'); assert.match(x.text, /哪个好/)
+  assert.equal(memberName(t, '2'), 'Claude 2'); assert.equal(memberName(t, '3'), 'GPT')
+  // 一起追问：每个都接着自己的会话
+  await act(c, t.id, { type: 'more', text: '再说说缺点' }); await idle(c)
+  const r1 = t.rounds[1]
+  assert.equal(r1.answers.length, 4); assert.ok(r1.answers.every(s => s.status === 'done'))
+  assert.match(r1.answers[0].text, /--resume claude-session/); assert.doesNotMatch(r1.answers[0].text, /之前的话题/)
+  // 单独问一个
+  await act(c, t.id, { type: 'more', text: '只问你', member: '3' }); await idle(c)
+  assert.equal(t.rounds[2].to, '3'); assert.deepEqual(t.rounds[2].answers.map(s => s.label), ['3']); assert.match(t.rounds[2].answers[0].text, /只问你/)
+  await assert.rejects(act(c, t.id, { type: 'more', text: 'x', member: '9' }), /没有这个 AI/)
+  await assert.rejects(act(c, t.id, { type: 'chat', text: 'x', member: '1' }), /不认识的操作/)
+  // 之后单问别的，能看到这一组的问答
+  const next = await ask(c, { mode: 'single', provider: 'claude', text: '总结一下' })
+  assert.match(next.answers[0].text, /用户追问 GPT：只问你/)
+  await assert.rejects(send(c, { mode: 'multi', text: 'x', members: [] }), /选 1 到 6 个 AI/)
+})
+
+test('多问：有一个没答成，重试只重跑它', async () => {
+  const c = fresh()
+  const t = await ask(c, { mode: 'multi', text: 'CLAUDE_FAIL 一下', members: [{ provider: 'claude' }, { provider: 'codex' }] })
+  assert.deepEqual(t.rounds[0].answers.map(s => s.status), ['error', 'done']); assert.equal(t.status, 'done')
+  const gpt = t.rounds[0].answers[1].text
+  await act(c, t.id, { type: 'retry' }); await idle(c)
+  assert.equal(t.rounds[0].answers[0].status, 'error'); assert.equal(t.rounds[0].answers[1].text, gpt, '答好的不重跑')
+})
 
 test('单问：第二次接着原会话', async () => {
   const c = fresh()
@@ -231,6 +268,44 @@ test('流水线：没出图算失败，修改意见在重试时还在', async ()
   assert.equal(step(t, '图').feedback, 'CODEX_FAIL 意见')
 })
 
+test('流水线：没画新图，但交来的是电脑上已有的图，也收进结果', async () => {
+  const c = fresh()
+  const old = join(tmp, 'old-pic.png'); writeFileSync(old, 'png')
+  const t = await runFlow(c, flow([node('图', { provider: 'codex', image: true, prompt: `NO_IMAGE 三个人物之前画好了：${old}` })]))
+  assert.equal(step(t, '图').status, 'done'); assert.equal(step(t, '图').files.length, 1)
+  assert.equal(step(t, '图').error, undefined)
+})
+
+test('用户后来改的要求一直有效：监工检查和重做都按它，不被检查意见覆盖', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('图'), node('稿')], ['图', '稿']), supervisor: 'claude' })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  await act(c, t.id, { type: 'followup', text: 'REDOLAST 人物要分开画' }); await idle(c)
+  assert.deepEqual(step(t, '稿').wants, ['插画照效果图画'])
+  assert.equal(step(t, '稿').asks, undefined)
+  // 用户自己再改一次：前面的要求还在，新的排在后面，下次干活都看得到
+  await act(c, t.id, { type: 'revise', step: '稿', feedback: '三个人物各一张' }); await idle(c)
+  assert.deepEqual(step(t, '稿').wants, ['插画照效果图画', '三个人物各一张'])
+  assert.match(step(t, '稿').text, /三个人物各一张/)
+})
+
+test('用户换了任务要做的东西：任务简介换成新的，写回画布，之前的零碎要求作废', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('图'), node('稿', { prompt: '画整页效果图' })], ['图', '稿']), supervisor: 'claude' })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  await act(c, t.id, { type: 'revise', step: '稿', feedback: '颜色深一点' }); await idle(c)
+  assert.deepEqual(step(t, '稿').wants, ['颜色深一点'])
+  await act(c, t.id, { type: 'followup', text: 'REDOLAST NEWTASK 不要整页了，人物分开画' }); await idle(c)
+  assert.equal(step(t, '稿').def.prompt, '3 个人物分开画，每人一张')
+  assert.equal(step(t, '稿').wants, undefined)
+  assert.equal(step(t, '稿').history.at(-1).task, '画整页效果图')
+  assert.ok(t.canvasAt)
+  assert.equal((await getFlow(t.flowId)).nodes.find(n => n.id === '稿').prompt, '3 个人物分开画，每人一张')
+  // 只是在原来基础上改：任务简介不变
+  await act(c, t.id, { type: 'followup', text: 'REDOLAST 再亮一点' }); await idle(c)
+  assert.equal(step(t, '稿').def.prompt, '3 个人物分开画，每人一张')
+})
+
 test('监工：先梳理需求，不合格打回重做，最后写总结', async () => {
   const c = fresh()
   const t = await runFlow(c, { ...flow([node('好'), node('差', { prompt: '做坏的' })], ['好', '差']), supervisor: 'claude' }, '芒果')
@@ -250,6 +325,97 @@ test('监工：打回两次还不行，就停下来交给用户', async () => {
   assert.equal(t.status, 'waiting'); assert.equal(step(t, '难').history.length, 2); assert.equal(step(t, '后').status, 'pending')
   await act(c, t.id, { type: 'approve', step: '难' }); await idle(c)
   assert.equal(t.status, 'done')
+})
+
+test('监工改流程：梳理完就把卡片摆到画布上连好线，开始时以画布为准；也可以撤回', async () => {
+  const c = fresh()
+  const two = { ...flow([node('图'), node('稿')], ['图', '稿']), supervisor: 'claude' }
+  const t = await runFlow(c, two, 'ADDSTEP')
+  assert.equal(t.status, 'waiting')
+  const { plan } = t.brief
+  assert.equal(plan.why, '需求里还要做网页')
+  assert.deepEqual(plan.steps.map(s => [s.id, s.change]), [['图', 'changed'], ['稿', 'changed'], ['web', 'new']])
+  assert.deepEqual(plan.steps[2].after, ['稿']); assert.deepEqual(plan.removed, [])
+  assert.ok(plan.savedAt, '还没开始就摆到画布上了')
+  const saved = await getFlow(t.flowId)
+  assert.deepEqual(saved.nodes.map(n => n.id), ['图', '稿', 'web']); assert.equal(saved.nodes[0].prompt, '图，写得更清楚')
+  assert.deepEqual(saved.edges, [{ from: '图', to: '稿' }, { from: '稿', to: 'web' }])
+  assert.ok(saved.nodes[2].x > saved.nodes[1].x, '新任务摆在后面')
+  // 用户自己在画布上又改了：开始时按画布上的样子
+  await saveFlow(t.flowId, { ...saved, nodes: saved.nodes.map(n => n.id === 'web' ? { ...n, title: '做成 HTML 页面' } : n) })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.deepEqual(t.steps.map(s => s.title), ['图', '稿', '做成 HTML 页面'])
+  assert.match(step(t, 'web').text, /把前面的结果做成网页/); assert.equal(plan.applied, true)
+
+  // 撤回：画布换回监工改之前的样子，照原样开始；还能再改回来
+  const keep = await runFlow(c, two, 'ADDSTEP')
+  await act(c, keep.id, { type: 'plan', use: false })
+  assert.deepEqual((await getFlow(keep.flowId)).nodes.map(n => n.id), ['图', '稿']); assert.equal(keep.brief.plan.off, true)
+  await act(c, keep.id, { type: 'plan', use: true })
+  assert.deepEqual((await getFlow(keep.flowId)).nodes.map(n => n.id), ['图', '稿', 'web']); assert.equal(keep.brief.plan.off, false)
+  await act(c, keep.id, { type: 'plan', use: false })
+  await act(c, keep.id, { type: 'approve' }); await idle(c)
+  assert.deepEqual(keep.steps.map(s => s.id), ['图', '稿']); assert.equal(keep.brief.plan.applied, undefined)
+})
+
+test('每个任务的确认方式：监工确认、等我确认、不用确认', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('图', { check: 'none', prompt: 'ALWAYSBAD' }), node('稿', { check: 'me' }), node('尾')], ['图', '稿'], ['稿', '尾']), supervisor: 'claude' })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.equal(step(t, '图').status, 'done'); assert.equal(step(t, '图').review, undefined, '不用确认就不检查')
+  assert.equal(step(t, '稿').status, 'waiting'); assert.equal(step(t, '稿').review.pass, true)
+  await act(c, t.id, { type: 'approve', step: '稿' }); await idle(c)
+  assert.equal(step(t, '尾').status, 'done'); assert.equal(step(t, '尾').review.pass, true); assert.equal(t.status, 'done')
+  // 旧数据只有 confirm，也认
+  assert.equal((await getFlow(t.flowId)).nodes[1].check, 'me')
+  await saveFlow('old', flow([node('旧', { confirm: true })]))
+  assert.equal((await getFlow('old')).nodes[0].check, 'me')
+  // 监工安排的任务也带确认方式
+  const p = await runFlow(fresh(), { ...flow([node('图')]), supervisor: 'claude' }, 'ADDSTEP ASKME')
+  assert.equal(p.brief.plan.flow.nodes.find(n => n.id === 'web').check, 'me')
+})
+
+test('监工改流程：给的流程用不了就不改，告诉用户原因', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('图')]), supervisor: 'claude' }, 'BADPLAN')
+  assert.equal(t.brief.plan, undefined); assert.match(t.brief.planError, /做成网页/)
+})
+
+test('监工权限：自动批准就直接按新流程开始；每步等我就检查完停下来', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('图'), node('稿')], ['图', '稿']), supervisor: 'claude', approval: 'auto' }, 'ADDSTEP NOQ')
+  await idle(c)
+  assert.equal(t.status, 'done'); assert.equal(t.phase, 'run'); assert.deepEqual(t.steps.map(s => s.id), ['图', '稿', 'web'])
+  // 有问题要问的，自动批准也先等用户回答
+  const asks = await runFlow(fresh(), { ...flow([node('图')]), supervisor: 'claude', approval: 'auto' }, 'ADDSTEP')
+  assert.equal(asks.status, 'waiting'); assert.equal(asks.phase, 'brief')
+
+  const d = fresh()
+  const s = await runFlow(d, { ...flow([node('图'), node('稿')], ['图', '稿']), supervisor: 'claude', approval: 'step' })
+  await act(d, s.id, { type: 'approve' }); await idle(d)
+  assert.equal(s.status, 'waiting'); assert.equal(step(s, '图').status, 'waiting'); assert.equal(step(s, '图').review.pass, true); assert.equal(step(s, '稿').status, 'pending')
+  await act(d, s.id, { type: 'approve', step: '图' }); await idle(d)
+  assert.equal(step(s, '稿').status, 'waiting')
+})
+
+test('跑完后对监工说哪里不对：只重做该重做的，确认过的前一步不动', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('图', { confirm: true }), node('稿')], ['图', '稿']), supervisor: 'claude' })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.equal(step(t, '图').status, 'waiting')
+  await act(c, t.id, { type: 'approve', step: '图' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.equal(step(t, '图').approved, true)
+  const picture = step(t, '图').text
+  // 只是问一句：什么都不重做
+  await act(c, t.id, { type: 'followup', text: '图里的人物是谁画的？' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.equal(t.followups[0].message, '图没问题，你想改哪里？'); assert.equal(step(t, '稿').history, undefined)
+  // 说后面没做好：只重做「稿」，接着它原来的会话改，「图」不动
+  await act(c, t.id, { type: 'followup', text: 'REDOLAST 人物画得不对' }); await idle(c)
+  assert.match(t.followups[1].message, /前面已确认/)
+  assert.deepEqual(t.followups[1].redo.map(r => r.step), ['稿'])
+  assert.equal(step(t, '图').text, picture); assert.equal(step(t, '图').history, undefined); assert.equal(step(t, '图').status, 'done')
+  assert.equal(step(t, '稿').history.length, 1); assert.match(step(t, '稿').text, /插画照效果图画/)
+  assert.equal(t.status, 'done'); assert.equal(t.report.status, 'done')
 })
 
 const waitFor = async f => { for (let i = 0; i < 300 && !f(); i++) await new Promise(r => setTimeout(r, 20)); assert.ok(f()) }
@@ -292,11 +458,105 @@ test('Chrome：GPT 做不到每次先问，直接说明', async () => {
   assert.match(args[args.indexOf('--settings') + 1], /navigate/); assert.ok(!claudeArgs({ access: 'read' }).includes('--chrome'))
 })
 
-test('会改文件的任务不会同时跑', async () => {
-  const t = await runFlow(fresh(), flow([node('写1', { write: true }), node('写2', { write: true, provider: 'codex' })]))
+test('流程画布：每个任务都能改项目文件夹，没有先后关系的同时跑', async () => {
+  const t = await runFlow(fresh(), flow([node('写1'), node('写2', { provider: 'codex' })]))
   const [a, b] = t.steps
-  assert.ok(a.startedAt >= b.endedAt || b.startedAt >= a.endedAt)
+  assert.ok(a.startedAt < b.endedAt && b.startedAt < a.endedAt)
   assert.match(step(t, '写1').text, /acceptEdits/); assert.match(step(t, '写2').text, /workspace-write/)
+  assert.match(step(t, '写1').text, /可能和你同时在做.*「写2」/)
+})
+
+test('流程画布：没选项目文件夹就自动新建一个，有监工的由监工起名，每次运行各用各的', async () => {
+  const projects = join(tmp, 'projects')
+  await saveFlow('auto', flow([node('a')]))
+  const a = store.create(store.defaultCwd)
+  await ask(a, { mode: 'pipeline', pipeline: 'auto', text: '画一只猫\n要橘色的' })
+  assert.equal(a.cwd, join(projects, '画一只猫'))
+  const b = store.create(store.defaultCwd)
+  await ask(b, { mode: 'pipeline', pipeline: 'auto', text: '画一只猫' })
+  assert.equal(b.cwd, join(projects, '画一只猫 2'))
+  // 有监工：梳理完按它起的名字改名（去掉斜杠这类不能用的字符），选过文件夹的不动
+  await saveFlow('named', { ...flow([node('a')]), supervisor: 'claude' })
+  const c = store.create(store.defaultCwd)
+  const t = await ask(c, { mode: 'pipeline', pipeline: 'named', text: '芒果' })
+  assert.equal(t.phase, 'brief'); assert.equal(c.cwd, join(projects, '芒果 项目 画图'))
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.equal(c.cwd, join(projects, '芒果 项目 画图'))
+  const d = fresh()
+  await ask(d, { mode: 'pipeline', pipeline: 'named', text: '芒果' })
+  assert.equal(d.cwd, project)
+})
+
+test('空画布：有监工就让它把任务排出来，没监工才提示', async () => {
+  await saveFlow('empty', { ...flow([]), supervisor: 'claude' })
+  const c = fresh()
+  const t = await ask(c, { mode: 'pipeline', pipeline: 'empty', text: '重新设计首页' })
+  assert.equal(t.status, 'waiting'); assert.equal(t.brief.planError, undefined)
+  assert.deepEqual((await getFlow('empty')).nodes.map(n => n.id), ['draw', 'web'])
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  assert.deepEqual(t.steps.map(s => s.status), ['done', 'done']); assert.equal(t.status, 'done')
+  // 监工没排出任务：开始时说清楚，不会空跑
+  await saveFlow('empty2', { ...flow([]), supervisor: 'claude' })
+  const c2 = fresh()
+  const t2 = await ask(c2, { mode: 'pipeline', pipeline: 'empty2', text: 'NOPLAN' })
+  await assert.rejects(act(c2, t2.id, { type: 'approve' }), /让它把任务排出来/)
+  assert.equal(t2.status, 'waiting')
+  // 没有监工：提示可以放一个监工
+  await saveFlow('empty3', flow([]))
+  await assert.rejects(send(fresh(), { mode: 'pipeline', pipeline: 'empty3', text: 'x' }), /放一个监工/)
+})
+
+test('流程画布：补选项目文件夹', async () => {
+  await saveFlow('nofolder', flow([node('a')]))
+  const c = store.create(store.defaultCwd)
+  c.sessions.claude = { id: 'old', seen: 1 }
+  setFolder(c, project)
+  assert.equal(c.cwd, project); assert.deepEqual(c.sessions, {})
+  assert.throws(() => setFolder(c, tmp), /已经有项目文件夹/)
+  const t = await ask(c, { mode: 'pipeline', pipeline: 'nofolder', text: '' })
+  assert.equal(t.status, 'done')
+})
+
+test('改项目文件夹外面的文件：允许一次、这次会话都允许、拒绝', async () => {
+  const outside = join(tmp, 'outside'), file = join(outside, 'a.txt')
+  const answer = async (c, t, choice) => {
+    await waitFor(() => t.steps.some(s => s.asks?.length))
+    const s = t.steps.find(x => x.asks?.length), a = s.asks[0]
+    assert.equal(a.folder, outside); assert.equal(a.path, file)
+    assert.match(s.progress, /等你同意改项目文件夹外的文件/)
+    await act(c, t.id, { type: 'answer', ask: a.id, choice })
+  }
+  // Claude：拒绝 → deny；允许一次 → allow，下次还要问
+  const c = fresh()
+  await saveFlow('outside', flow([node('a', { prompt: `OUTSIDE:${file}` })]))
+  let t = await send(c, { mode: 'pipeline', pipeline: 'outside', text: '' })
+  await answer(c, t, 'deny'); await idle(c)
+  assert.match(step(t, 'a').text, /^deny /)
+  t = await send(c, { mode: 'pipeline', pipeline: 'outside', text: '' })
+  await answer(c, t, 'once'); await idle(c)
+  assert.match(step(t, 'a').text, /^allow /)
+  // 这次会话都允许：同一个对话里不再问，Claude 和 GPT 都算；换一个对话要重新问
+  t = await send(c, { mode: 'pipeline', pipeline: 'outside', text: '' })
+  await answer(c, t, 'session'); await idle(c)
+  await saveFlow('outside2', flow([node('a', { prompt: `OUTSIDE:${file}` }), node('b', { provider: 'codex', prompt: `OUTSIDE:${file}` })]))
+  t = await ask(c, { mode: 'pipeline', pipeline: 'outside2', text: '' })
+  assert.match(step(t, 'a').text, /^allow /); assert.match(step(t, 'b').text, /outside:acceptForSession/)
+  const d = fresh()
+  t = await send(d, { mode: 'pipeline', pipeline: 'outside', text: '' })
+  await answer(d, t, 'once'); await idle(d)
+  // GPT：允许一次 → accept；拒绝 → decline；停止时当作拒绝
+  await saveFlow('outside3', flow([node('b', { provider: 'codex', prompt: `OUTSIDE:${file}` })]))
+  const e = fresh()
+  t = await send(e, { mode: 'pipeline', pipeline: 'outside3', text: '' })
+  await answer(e, t, 'once'); await idle(e)
+  assert.match(step(t, 'b').text, /outside:accept$/)
+  t = await send(e, { mode: 'pipeline', pipeline: 'outside3', text: '' })
+  await answer(e, t, 'deny'); await idle(e)
+  assert.match(step(t, 'b').text, /outside:decline/)
+  // 项目文件夹里面的不用问
+  await saveFlow('inside', flow([node('a', { prompt: `OUTSIDE:${join(project, 'b.txt')}` })]))
+  t = await ask(fresh(), { mode: 'pipeline', pipeline: 'inside', text: '' })
+  assert.match(step(t, 'a').text, /^allow /)
 })
 
 test('Codex 的 MCP：放行选中的，没配置的和能控制电脑的会拒绝', async () => {
@@ -654,4 +914,159 @@ test('回应分歧后再讨论一轮：专家看到用户的话，主持人按�
   // 之后接着问，也知道用户的回应
   const next = await ask(c, { mode: 'single', provider: 'claude', text: '然后呢' })
   assert.match(next.answers[0].text, /其实我是想给社媒找新方向/)
+})
+
+test('监工可在运行后增补流程，坏方案不写入、不派发', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('稿')]), supervisor: 'claude' })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  await act(c, t.id, { type: 'followup', text: 'ADDSTEP' }); await idle(c)
+  assert.equal(step(t, 'web')?.status, 'done')
+  assert.deepEqual((await getFlow(t.flowId)).edges, [{ from: '稿', to: 'web' }])
+  const saved = await getFlow(t.flowId)
+  await act(c, t.id, { type: 'followup', text: 'BADPLAN' }); await idle(c)
+  assert.equal(t.followups.at(-1).status, 'error')
+  assert.deepEqual(await getFlow(t.flowId), saved)
+  assert.equal(step(t, 'web').history, undefined)
+})
+
+test('跳过中间等待的任务，保留已确认的图，重连并启动设计稿', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...flow([node('图', { confirm: true }), node('人物', { confirm: true }), node('稿')], ['图','人物'], ['人物','稿']), supervisor: 'claude' })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  await act(c, t.id, { type: 'approve', step: '图' }); await idle(c)
+  const pic = step(t, '图').text
+  await act(c, t.id, { type: 'skipStep', step: '人物' }); await idle(c)
+  assert.equal(step(t, '图').approved, true)
+  assert.equal(step(t, '图').text, pic)
+  assert.equal(step(t, '人物'), undefined)
+  assert.equal(step(t, '稿').status, 'done')
+  assert.deepEqual(t.edges, [{ from: '图', to: '稿' }])
+  assert.deepEqual((await getFlow(t.flowId)).edges, t.edges)
+})
+
+async function traceThreads(run) {
+  const path = join(tmp, 'threads-' + crypto.randomUUID())
+  process.env.FAKE_THREADS = path
+  try {
+    await run(() => readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line)))
+  } finally { delete process.env.FAKE_THREADS }
+}
+
+test('Codex 最近：主持检查和总结用临时会话，会议专家和之后的单问共用主会话', async () => {
+  await traceThreads(async events => {
+    const c = fresh()
+    const t = await ask(c, council('讨论计划', { chair: 'codex', min: 2, max: 2 }))
+    assert.equal(t.status, 'done')
+    const id = c.sessions.codex.id
+    await ask(c, { mode: 'single', provider: 'codex', text: '接着讨论' })
+    const log = events()
+    assert.equal(log.filter(e => e.ephemeral).length, 2)
+    assert.deepEqual(log.filter(e => e.method === 'thread/start' && !e.ephemeral).map(e => e.threadId), [id])
+    assert.deepEqual(log.filter(e => e.method === 'thread/resume').map(e => e.threadId), [id, id])
+    assert.equal(log.find(e => e.method === 'thread/name/set').name, 'Roundtable · 讨论计划')
+    assert.equal(log.filter(e => e.method === 'thread/archive').length, 0)
+    assert.ok(codexArgs({ ephemeral: true }).includes('--ephemeral'))
+  })
+})
+
+test('Codex 最近：并行任务只保留一个主会话，后台改图恢复同一个 ID 并再次归档', async () => {
+  await traceThreads(async events => {
+    const c = fresh()
+    const t = await runFlow(c, flow(['甲', '乙'].map(id => node(id, { provider: 'codex', image: true, check: 'me' }))))
+    assert.equal(t.status, 'waiting')
+    const [id] = c.recent.codex.background
+    assert.ok(id && id !== c.recent.codex.primary)
+    const bg = t.steps.find(s => s.sessionId === id)
+    const first = bg.files[0]
+    c.recent.codex = JSON.parse(JSON.stringify(c.recent.codex))
+    await act(c, t.id, { type: 'revise', step: bg.id, feedback: '换个颜色' }); await idle(c)
+    assert.equal(bg.sessionId, id)
+    assert.notEqual(bg.files[0], first)
+    assert.equal(bg.files.length, 1)
+    assert.match(bg.text, /在上一张图的基础上改/)
+    assert.deepEqual(events().filter(e => e.threadId === id).map(e => e.method),
+      ['thread/start', 'thread/archive', 'thread/unarchive', 'thread/resume', 'thread/archive'])
+    assert.deepEqual(events().filter(e => e.threadId === c.recent.codex.primary).map(e => e.method), ['thread/start', 'thread/name/set'])
+  })
+})
+
+test('Codex 最近：旧会话不改名、不归档，归档失败也不重跑或丢掉结果', async () => {
+  await traceThreads(async events => {
+    const c = fresh()
+    c.sessions.codex = { id: 'existing-thread', seen: 0 }
+    await ask(c, { mode: 'single', provider: 'codex', text: '原来的问题' })
+    process.env.FAKE_ARCHIVE_ERROR = '1'
+    try {
+      const t = await runFlow(c, flow([node('x', { provider: 'codex' })]))
+      assert.equal(t.status, 'done')
+      assert.match(t.steps[0].warnings[0], /未能归档/)
+      assert.deepEqual(events().map(e => e.method), ['thread/resume', 'thread/start', 'thread/archive'])
+      assert.deepEqual(events().filter(e => e.threadId === 'existing-thread').map(e => e.method), ['thread/resume'])
+    } finally { delete process.env.FAKE_ARCHIVE_ERROR }
+  })
+})
+
+test('Codex 最近：开会前的梳理能接着聊，主持人的开场白不占主会话', async () => {
+  await traceThreads(async events => {
+    const c = fresh()
+    const t = await ask(c, council('选甲还是乙', { chair: 'codex', brief: true }))
+    const id = t.brief.sessionId
+    assert.equal(c.recent.codex.primary, undefined)
+    await act(c, t.id, { type: 'brief', text: '补充背景' }); await idle(c)
+    await act(c, t.id, { type: 'approve' }); await idle(c)
+    assert.equal(t.status, 'done')
+    assert.notEqual(c.sessions.codex.id, id)
+    assert.equal(c.recent.codex.primary, c.sessions.codex.id)
+    assert.deepEqual(events().filter(e => e.threadId === id).map(e => e.method),
+      ['thread/start', 'thread/archive', 'thread/unarchive', 'thread/resume', 'thread/archive'])
+  })
+})
+
+test('Codex 最近：验收、总结和监工答疑不留新条目', async () => {
+  await traceThreads(async events => {
+    const c = fresh()
+    const t = await runFlow(c, { ...flow([node('稿')]), supervisor: 'codex' })
+    await act(c, t.id, { type: 'approve' }); await idle(c)
+    assert.equal(t.status, 'done')
+    await act(c, t.id, { type: 'followup', text: '做完了吗？' }); await idle(c)
+    assert.equal(t.followups.at(-1).message, '答复')
+    assert.deepEqual(events().filter(e => e.method === 'thread/start').map(e => e.ephemeral), [false, true, true, true])
+  })
+})
+
+test('流程画布：旧记录保持原样，打开新目录只更换旧项目路径', async () => {
+  const { openWorkspace, workspaceFlow } = await import('../src/workspaces.js')
+  const old = fresh()
+  const legacy = 'legacy-flow'
+  old.turns.push({ mode: 'pipeline', flowId: 'different' }, { mode: 'pipeline', flowId: legacy })
+  await saveFlow(legacy, flow([node('文件', { prompt: '读 /outside/in.png，写 ' + project + '/a.png，副本到 ' + project + '，保留 ' + project + '-old' })]))
+  const [a,b] = await Promise.all([openWorkspace(legacy), openWorkspace(legacy)])
+  assert.equal(a.id, b.id)
+  assert.notEqual(a.id, old.id)
+  assert.notEqual(a.cwd, old.cwd)
+  assert.deepEqual(a.sessions, {})
+  assert.equal(a.turns.length, 0)
+  assert.equal((await openWorkspace(legacy, { conversationId: old.id })).id, old.id)
+  assert.equal((await workspaceFlow(a, legacy)).nodes[0].prompt, '读 /outside/in.png，写 ' + a.cwd + '/a.png，副本到 ' + a.cwd + '，保留 ' + project + '-old')
+  assert.equal((await workspaceFlow(old, legacy)).nodes[0].prompt, (await getFlow(legacy)).nodes[0].prompt)
+  assert.equal(old.turns.length, 2)
+})
+
+test('流程画布：新运行保持画布，项目里有独立图片副本，不能接其他流程的会话', async () => {
+  const { openWorkspace } = await import('../src/workspaces.js')
+  await saveFlow('sep', flow([node('出图', { provider: 'codex', image: true })]))
+  const first = await openWorkspace('sep')
+  const t = await ask(first, { mode: 'pipeline', pipeline: 'sep', text: '测试出图' })
+  assert.equal(t.status, 'done')
+  const file = '出图-' + t.steps[0].files[0].slice(0, 8) + '.png'
+  assert.equal(readFileSync(join(first.cwd, file), 'utf8'), 'png')
+  const second = await openWorkspace('sep', { fresh: true })
+  assert.notEqual(first.cwd, second.cwd)
+  assert.equal(second.turns.length, 0)
+  assert.equal(second.recent, undefined)
+  assert.throws(() => readFileSync(join(second.cwd, file)))
+  assert.equal((await getFlow('sep')).nodes.length, 1)
+  await assert.rejects(send(first, { mode: 'pipeline', pipeline: 'legacy-flow' }), /自己的对话/)
+  await assert.rejects(send(first, { mode: 'single', provider: 'claude', text: '其他' }), /自己的对话/)
 })

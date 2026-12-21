@@ -25,7 +25,7 @@ language.onchange = () => attempt(async () => {
 
 const turnsEl = $('#turns'), scroll = $('#scroll'), textEl = $('#text')
 const prefs = { mode: 'council', min: 2, max: 5, brief: true, mcp: {}, tune: {}, ...JSON.parse(localStorage.getItem('roundtable') || '{}') }
-if (!['single', 'council'].includes(prefs.mode)) prefs.mode = 'council'
+if (!['single', 'council', 'multi'].includes(prefs.mode)) prefs.mode = 'council'
 if (prefs.effort) { prefs.tune.codex ??= { effort: prefs.effort }; delete prefs.effort } // 以前只有 GPT 能选强度
 const savePrefs = () => localStorage.setItem('roundtable', JSON.stringify(prefs))
 
@@ -44,7 +44,7 @@ async function api(path, body) {
 const notice = msg => { for (const n of document.querySelectorAll('.notice')) n.textContent = statusText(msg) || '' }
 const attempt = async fn => { try { notice(''); return await fn() } catch (err) { notice(err instanceof TypeError ? tr('连不上 Roundtable，请看看终端里它是否还在运行') : err.message) } }
 
-const attach = createAttach({ api, notice, onChange(key) { if (key === 'main') $('#tray').innerHTML = attach.tray(key); else if (key === 'run') editor.drawTray(); else render() } })
+const attach = createAttach({ api, notice, onChange(key) { if (key === 'main') $('#tray').innerHTML = attach.tray(key); else if (key.startsWith('run:')) { if (key === editor.runKey) editor.drawTray() } else render() } })
 $('#pick').innerHTML = attach.button('main')
 // 小输入框：托盘、附件按钮
 const withFiles = (key, row) => `<div data-drop="${key}">${attach.tray(key)}<div class="row">${row(attach.button(key))}</div></div>`
@@ -78,7 +78,12 @@ const renderQuestions = (s, a) => `<div class="consent inquiry" data-k="${esc(a.
   ${q.options.length ? `<div class="options-row">${q.options.map(o => `<button type="button" data-option="${esc(o)}">${esc(o)}</button>`).join('')}</div>` : ''}
   <textarea rows="1" class="grow" id="${esc(a.id)}-${i}" data-k="${esc(a.id)}-${i}" data-attach="${esc(a.id)}" placeholder="${q.options.length ? tr('点上面的选项，或者自己写') : tr('写在这里')}" autocomplete="off"></textarea></div>`).join('')}
   ${attach.tray(a.id)}<div class="row"><button type="button" class="primary" data-inquire="send">${tr('填好了，继续')}</button>${attach.button(a.id)}<button type="button" data-inquire="skip">${tr('跳过，让它自己判断')}</button></div></div>`
-const renderAsks = s => s.status !== 'running' ? '' : (s.asks ?? []).map(a => a.questions ? renderQuestions(s, a) : `<div class="consent"><b>${esc(provider(s.provider).name)} ${a.app ? `${tr('想在你的')} ${esc(a.app)} ${tr('里做这件事')}` : tr('想用你的 Chrome')}</b>
+// 改项目文件夹外面的文件、在沙箱外运行命令：允许一次 / 这次会话都允许 / 拒绝
+const renderFolderAsk = (s, a) => `<div class="consent"><b>${esc(provider(s.provider).name)} ${a.command ? tr('想在项目文件夹外运行命令') : tr('想改项目文件夹外面的文件')}</b>
+  ${a.command ? `<pre class="cmd">${esc(a.command)}</pre>${a.where ? `<p class="hint">${tr('在这个文件夹里运行：')}${esc(a.where)}</p>` : ''}` : `<p class="hint">${tr('文件夹：')}<b>${esc(a.folder)}</b></p><ol>${String(a.path ?? '').split('\n').filter(Boolean).map(x => `<li>${tr(a.action === 'write' ? '新建或覆盖' : '修改')} ${esc(x)}</li>`).join('')}</ol>`}
+  ${a.reason ? `<p class="hint">${tr('它的理由：')}${esc(a.reason)}</p>` : ''}
+  <div class="row"><button type="button" class="primary" data-choice="once" data-ask="${esc(a.id)}">${tr('允许一次')}</button><button type="button" data-choice="session" data-ask="${esc(a.id)}">${a.command ? tr('这次会话里同样的命令都允许') : tr('这次会话里这个文件夹都允许')}</button><button type="button" data-choice="deny" data-ask="${esc(a.id)}">${tr('拒绝')}</button></div></div>`
+const renderAsks = s => s.status !== 'running' ? '' : (s.asks ?? []).map(a => a.questions ? renderQuestions(s, a) : a.folder || a.command ? renderFolderAsk(s, a) : `<div class="consent"><b>${esc(provider(s.provider).name)} ${a.app ? `${tr('想在你的')} ${esc(a.app)} ${tr('里做这件事')}` : tr('想用你的 Chrome')}</b>
   ${a.page ? `<p class="hint">${tr('最近打开的网址：')}${esc(a.page)}</p>` : ''}<ol>${a.steps.map(x => `<li>${esc(x)}</li>`).join('')}</ol>
   <div class="row"><button type="button" class="primary" data-answer="yes" data-ask="${esc(a.id)}">${tr('同意这一次')}</button><button type="button" data-answer="no" data-ask="${esc(a.id)}">${tr('不同意')}</button></div></div>`).join('')
 // 思考和动作。进行中直接显示，做完收成一行
@@ -93,7 +98,7 @@ function renderTrace(s) {
 // 占了多少窗口，到 85% 会自动压缩
 const meter = s => s.usage ? `<span class="meter" title="${tr('这家 AI 的对话已用')} ${Math.round(s.usage.used / 1000)}${tr('k，共')} ${Math.round(s.usage.window / 1000)}${tr('k。到 85% 会自动压缩，然后接着做')}">${tr('对话已用')} ${Math.max(1, Math.round(s.usage.used / s.usage.window * 100))}%</span>` : ''
 const bodyOf = (s, asks = true) => `${asks ? renderAsks(s) : ''}${renderTrace(s)}${pics(s.files)}${s.text && ['done', 'waiting'].includes(s.status) ? `<div class="md">${markdown(s.text)}</div>` : ''}${notes(s)}`
-const who = (s, extra = '') => `<div class="who ${s.status}">${dot(s.provider)}<b>${esc(provider(s.provider).name)}</b>${s.effort ? `<span>${esc(tuneLabel(s.provider, s))}</span>` : ''}${extra}${status(s)}${meter(s)}</div>`
+const who = (s, extra = '', name) => `<div class="who ${s.status}">${dot(s.provider)}<b>${esc(name ?? provider(s.provider).name)}</b>${s.effort ? `<span>${esc(tuneLabel(s.provider, s))}</span>` : ''}${extra}${status(s)}${meter(s)}</div>`
 const retry = t => ['error', 'cancelled'].includes(t.status) ? `<div class="row"><button type="button" data-act="retry">${tr('重试')}</button></div>` : ''
 
 // 字母换回名字
@@ -117,7 +122,7 @@ function renderMerge(t) {
   // 选完或写完，可以把回应交给专家们再想一轮
   const again = isLast(t) && t.status === 'done' ? `<div class="rethink"><button type="button" class="primary" data-act="rethink">${tr('带着我的回应再讨论一轮')}</button><span class="hint">${tr('主持人会把你的选择和想法交给几位专家，他们重新想一轮，再出一份新的总结。不确定、想补充背景，也可以写在上面。')}</span></div>` : ''
   return `<div class="merge">
-    <section class="advice"><h3>${tr('最终建议')}</h3><div class="md summary">${markdown(named(t, r.summary))}</div></section>
+    <section class="advice"><h3>${tr('最终建议')}</h3><div class="md summary">${markdown(named(t, r.summary))}</div>${t.status === 'done' ? `<div class="handoff"><button type="button" data-handoff="${t.id}">${tr('交给流程画布去做')}</button><span class="hint">${tr('结论和你拍板的选择会填进画布的需求里，监工会按它安排任务。')}</span></div>` : ''}</section>
     ${r.disagreements.length ? `<section class="split"><h3>${english ? (left ? `${left} open decision${left === 1 ? '' : 's'}` : 'Decisions saved') : `分歧，${left ? `还有 ${left} 个等你拍板` : '都已拍板'}`}</h3>${splits}${again}</section>` : ''}
     ${section(tr('共识'), r.consensus.map(c => `<li>${esc(named(t, c))}</li>`))}
     ${section(tr('补充'), r.supplements.map(s => `<li>${esc(named(t, s.point))} <span class="from">${esc(named(t, s.from))}</span></li>`))}
@@ -134,8 +139,28 @@ function renderBrief(t) {
   const peek = b.topic?.split('\n').map(l => l.replace(/^[#>*\-\s\d.、]+/, '').replace(/[*`]/g, '').trim()).find(Boolean) ?? ''
   const topic = b.topic ? `<details class="topic" data-k="${t.id}-topic"><summary><b>${council ? tr('准备发给大家的议题') : tr('准备交给流水线的需求')}</b><span class="peek">${esc(peek)}</span></summary><div class="md">${markdown(b.topic)}</div></details>` : ''
   const pending = (b.pending ? `<p class="mine">${esc(b.pending)}</p>${chips(b.given)}` : '') + (b.status === 'running' && b.draft ? `<div class="md drafting">${markdown(b.draft)}</div>` : '')
-  const go = waiting ? withFiles(`${t.id}-brief`, pick => `<button type="button" class="primary" data-act="approve">${council ? tr('开始思考') : tr('可以，开始流程')}</button><textarea rows="1" class="grow" data-k="${t.id}-brief" data-attach="${t.id}-brief" data-brief placeholder="${tr('回答或补充')}" aria-label="${tr('回答或补充')}"></textarea>${pick}<button type="button" data-act="brief">${tr('发送')}</button>`) : ''
-  return `${talk}${pending}${topic}${notes(b)}${go}`
+  // 监工改的流程梳理完就摆到画布上了；等着开始时可以撤回，撤回了还能改回来
+  const plan = !council && b.plan, fresh = plan && waiting && plan.base
+  const undoPlan = fresh ? `<button type="button" data-act="plan" data-use="${plan.off ? 1 : 0}">${plan.off ? tr('改回监工的安排') : tr('撤回监工的改动')}</button>` : ''
+  const go = waiting ? withFiles(`${t.id}-brief`, pick => `<button type="button" class="primary" data-act="approve">${council ? tr('开始思考') : tr('可以，开始流程')}</button>${undoPlan}<textarea rows="1" class="grow" data-k="${t.id}-brief" data-attach="${t.id}-brief" data-brief placeholder="${tr('回答或补充')}" aria-label="${tr('回答或补充')}"></textarea>${pick}<button type="button" data-act="brief">${tr('发送')}</button>`) : ''
+  const err = !council && b.planError && waiting ? `<p class="notice">${tr('监工想改流程，但改出来的流程用不了：')}${esc(statusText(b.planError) ?? b.planError)}</p>` : ''
+  return `${talk}${pending}${topic}${plan ? renderPlan(t, plan, fresh) : ''}${err}${notes(b)}${go}`
+}
+
+// 监工安排的新流程：每个任务新加、改过还是没变，点开看任务简介
+const PLAN_TAGS = { new: '新增', changed: '改过', same: '没变' }
+function renderPlan(t, plan, fresh) {
+  const check = n => ({ me: tr('等我确认'), none: tr('不用确认') })[n.check ?? (n.confirm ? 'me' : '')]
+  const flags = n => [n.image && tr('出图'), n.write && tr('改项目文件'), check(n), n.browser && 'Chrome', n.mcpServers?.length && n.mcpServers.join(english ? ', ' : '、')].filter(Boolean)
+  const items = plan.steps.map(s => {
+    const n = plan.flow.nodes.find(x => x.id === s.id) ?? {}
+    const meta = [provider(s.provider).name, s.after.length ? `${tr('等')}「${s.after.map(esc).join('」「')}」` : tr('最先开始'), ...flags(n).map(esc)].join(' · ')
+    return `<li class="is-${s.change}"><details data-k="${t.id}-plan-${esc(s.id)}"><summary><span class="tag">${tr(PLAN_TAGS[s.change])}</span><b>${esc(s.title)}</b><span class="meta">${meta}</span></summary><div class="md">${markdown(s.prompt)}</div></details></li>`
+  }).join('')
+  const removed = plan.removed.length ? `<p class="hint">${tr('去掉的任务：')}${plan.removed.map(esc).join(english ? ', ' : '、')}</p>` : ''
+  // 旧数据：没有 base 的是以前「先问再换」的建议
+  const title = plan.off ? tr('监工建议过的流程（已撤回）') : plan.applied || plan.base ? (fresh ? tr('监工已经把流程排到画布上了') : tr('已按监工的安排改了流程')) : tr('监工建议过的流程（没有采用）')
+  return `<div class="plan"><b>${title}</b>${plan.why ? `<p>${esc(plan.why)}</p>` : ''}<ol>${items}</ol>${removed}${fresh && !plan.off ? `<p class="hint">${tr('画布上已经换好了，你可以接着在画布上改。点开始时按画布上的样子来。')}</p>` : ''}${plan.saveError ? `<p class="notice">${tr('画布没能更新：')}${esc(plan.saveError)}</p>` : ''}</div>`
 }
 
 // 每家一个聊天框：先是各轮发言，讨论完可以接着单独问它
@@ -184,13 +209,70 @@ function renderCouncil(t) {
     ${done ? `<p class="hint panes-tip">${tr('点开一家，可以看它的全过程，也可以接着单独问它。')}</p>` : ''}<div class="panes">${t.members.map(m => renderPane(t, m)).join('')}</div>`
 }
 
+// ---------- 多问：同一个问题几个 AI 各答各的，可以一起追问，也可以单独问一个 ----------
+
+const MAX_MULTI = 6
+// 同一家加了好几次时带上编号：Claude 1、Claude 2
+const memberName = (t, m) => { const same = t.members.filter(x => x.provider === m.provider); return provider(m.provider).name + (same.length > 1 ? ` ${same.indexOf(m) + 1}` : '') }
+const live = s => ['running', 'pending'].includes(s?.status)
+function renderMulti(t) {
+  return `<div class="panes multi">${t.members.map(m => multiPane(t, m)).join('')}</div>`
+}
+function multiPane(t, m) {
+  const mine = t.rounds.map((r, i) => ({ r, i, a: r.answers.find(a => a.label === m.label) })).filter(x => x.a)
+  const now = mine.at(-1).a, name = memberName(t, m), key = `${t.id}-${m.label}`
+  const body = mine.map(({ r, i, a }) => (i ? `<p class="mine">${r.to ? `<span class="to">${tr('只问它')}</span>` : ''}${esc(r.question)}</p>${chips(r.given)}` : '') + bodyOf(a, false)).join('')
+  const again = isLast(t) && mine.at(-1).i === t.rounds.length - 1 && ['error', 'cancelled'].includes(now.status) ? `<div class="row"><button type="button" data-act="retry">${tr('重试')}</button></div>` : ''
+  const ask = isLast(t) ? `<div class="pane-ask">${withFiles(`${key}-ask`, pick => `<textarea rows="1" class="grow" data-k="${key}-ask" data-attach="${key}-ask" placeholder="${tr('单独问')} ${esc(name)}" aria-label="${tr('单独问')} ${esc(name)}"></textarea>${pick}<button type="button" data-act="more" data-member="${m.label}" ${live(now) ? 'disabled' : ''}>${tr('发送')}</button>`)}</div>` : ''
+  return `<details class="pane" data-k="${key}-pane" open>
+    <summary>${who({ ...now, provider: m.provider }, '', name)}</summary>
+    <div class="pane-body" data-stick>${body}${again}</div>${renderAsks(now)}${ask}
+  </details>`
+}
+// 选的几个 AI 和上一组完全一样，底下的输入框就是一起追问；改了就开新的一组
+const group = () => {
+  const ready = setup.providers.filter(usable), ok = (prefs.group ?? []).filter(m => ready.some(p => p.id === m.provider))
+  return (ok.length || prefs.group?.length === 0 ? ok : ready.map(p => ({ provider: p.id }))).slice(0, MAX_MULTI)
+}
+const groupBody = () => group().map(m => ({ provider: m.provider, ...tuneOf(m.provider, m) }))
+function sameGroup(t) {
+  const now = groupBody(), key = m => `${m.provider}/${m.model ?? ''}/${m.effort ?? ''}`
+  return t?.mode === 'multi' && t.members.length === now.length && t.members.every((m, i) => key(m) === key(now[i]))
+}
+const followingUp = () => prefs.mode === 'multi' && sameGroup(conv?.turns.at(-1))
+
 const reviewNote = r => r ? `<p class="review ${r.pass ? 'pass' : ''}">${tr('监工：')}${esc(r.comment)}</p>` : ''
 function renderSupervisor(t) {
   const briefing = t.phase === 'brief'
   const slot = briefing ? t.brief : t.report ?? { status: t.status === 'running' ? 'running' : 'done', startedAt: t.steps.find(s => s.startedAt)?.startedAt, progress: tr('正在监工') }
   const log = t.steps.flatMap(s => [...(s.history ?? []), s].filter(h => h.review).map(h => `<li><b>${esc(s.title)}</b>　${h.review.pass ? tr('合格') : tr('没通过')}${english ? ' · ' : '：'}${esc(h.review.comment)}</li>`)).join('')
   return `<section class="host">${who({ ...slot, provider: t.supervisor }, `<span class="role">${tr('监工')}</span>`)}${briefing ? renderBrief(t) + (isLast(t) ? retry(t) : '')
-    : `${t.report ? bodyOf(t.report) : ''}${log ? `<ul class="log">${log}</ul>` : `<p class="hint">${tr('任务做完一个，就检查一个。')}</p>`}${t.brief ? `<details data-k="${t.id}-brief"><summary>${tr('梳理后的需求')}</summary>${renderBrief(t)}</details>` : ''}`}</section>`
+    : `${t.report ? bodyOf(t.report) : ''}${log ? `<ul class="log">${log}</ul>` : `<p class="hint">${tr('任务做完一个，就检查一个。')}</p>`}${renderFollowups(t)}${t.brief ? `<details data-k="${t.id}-brief"><summary>${tr('梳理后的需求')}</summary>${renderBrief(t)}</details>` : ''}`}</section>`
+}
+
+// 跑完以后用户和监工的来回：用户说哪里不对，监工说让谁重做
+function renderFollowups(t) {
+  return (t.followups ?? []).map((f, i) => {
+    const redo = (f.redo ?? []).map(r => t.steps.find(s => s.id === r.step)?.title).filter(Boolean)
+    const said = f.status === 'running' ? (f.draft ? `<div class="md drafting">${markdown(f.draft)}</div>` : `<p class="hint">${tr('监工正在看')}</p>`)
+      : f.message ? `<div class="md">${markdown(f.message)}</div>${redo.length ? `<p class="hint">${tr('重做：')}「${redo.map(esc).join('」「')}」</p>` : ''}`
+      : f.error ? `<p class="notice">${esc(statusText(f.error) ?? f.error)}</p>` : ''
+    return `<div class="followup"><p class="mine">${esc(f.ask)}</p>${chips(f.given)}${said}${f.plan ? renderPlan({ id: t.id + '-follow-' + i }, f.plan, false) : f.unchanged ? `<p class="hint">${tr('本次没有修改流程或派发任务')}</p>` : ''}</div>`
+  }).join('')
+}
+
+// 会议的结论交给流程画布：打开上次用的流程，把结论填进需求框
+function handoff(t) {
+  const r = t.merge.result
+  const picked = r.disagreements.map((d, i) => t.decisions?.[i] && `- ${named(t, d.topic)}：${t.decisions[i]}`).filter(Boolean)
+  const text = [english ? 'Carry out what the meeting decided.' : '按会议室讨论出来的结论去做。', `${english ? 'Question' : '问题'}：${t.text}`,
+    `${english ? 'Conclusion' : '结论'}：\n${named(t, r.summary)}`, picked.length ? `${english ? 'My decisions' : '我拍板的选择'}：\n${picked.join('\n')}` : ''].filter(Boolean).join('\n\n')
+  return attempt(async () => {
+    await ready
+    const id = (setup.flows.find(f => f.id === prefs.pipeline) ?? setup.flows[0])?.id
+    if (!id) throw new Error(tr('还没有流程，先在流程画布里新建一个'))
+    await openFlow(id, { fresh: true, carry: text })
+  })
 }
 
 const isLast = t => t === conv.turns.at(-1)
@@ -198,11 +280,12 @@ function renderStep(t, s) {
   const next = t.edges.filter(e => e.from === s.id).map(e => t.steps.find(x => x.id === e.to))
   const waits = s.status === 'pending' && t.edges.filter(e => e.to === s.id).map(e => t.steps.find(x => x.id === e.from)).filter(p => p.status !== 'done')
   const key = `${t.id}-${s.id}`
-  const history = s.history?.length ? `<details data-k="${key}-hist"><summary>${english ? `Previous versions (${s.history.length})` : `之前的 ${s.history.length} 版`}</summary>${s.history.map(h => `${pics(h.files, true)}${h.files?.length ? '' : `<div class="md">${markdown(h.text)}</div>`}${reviewNote(h.review)}`).join('<hr>')}</details>` : ''
+  const history = s.history?.length ? `<details data-k="${key}-hist"><summary>${english ? `Previous versions (${s.history.length})` : `之前的 ${s.history.length} 版`}</summary>${s.history.map(h => `${h.task && h.task !== s.def?.prompt ? `<p class="was-task">${tr('当时的任务：')}${esc(h.task)}</p>` : ''}${pics(h.files, true)}${h.files?.length ? '' : `<div class="md">${markdown(h.text)}</div>`}${reviewNote(h.review)}`).join('<hr>')}</details>` : ''
   const form = first => withFiles(`${key}-fb`, pick => `${first}<textarea rows="1" class="grow" data-k="${key}-fb" data-attach="${key}-fb" data-feedback placeholder="${tr('哪里要改？')}" aria-label="${tr('修改意见')}"></textarea>${pick}<button type="button" data-act="revise">${tr('按意见重做')}</button>`)
   let controls = ''
   if (isLast(t) && s.status === 'waiting') controls = form(`<button type="button" class="primary" data-act="approve">${next.length ? `${tr('可以，交给')} ${esc([...new Set(next.map(n => provider(n.provider).name))].join(english ? ' and ' : ' 和 '))}` : tr('可以，完成')}</button>`)
   if (isLast(t) && s.status === 'done') controls = `<details data-k="${key}-redo"><summary>${next.length ? tr('回头改这个任务（后面的会跟着重做）') : tr('再改一下')}</summary>${form('')}</details>`
+  if (isLast(t) && t.supervisor && t.steps.length > 1 && t.status !== 'running' && s.status !== 'done') controls += `<button type="button" data-act="skipStep">${tr('跳过并移除')}</button>`
   return `<div class="step ${s.status}" data-step="${esc(s.id)}"><div class="who ${s.status}">${dot(s.provider)}<b>${esc(s.title)}</b><span>${esc(provider(s.provider).name)}</span>${waits?.length ? `<span>${tr('等「')}${esc(waits.map(w => w.title).join(english ? '”, “' : '」「'))}${tr('」完成')}</span>` : status(s)}</div>${bodyOf(s)}${reviewNote(s.review)}${history}${controls}</div>`
 }
 function renderPipeline(t) {
@@ -212,7 +295,7 @@ function renderPipeline(t) {
 
 function renderTurn(t, last) {
   const inner = t.mode === 'single' ? `${who(t.answers[0])}${bodyOf(t.answers[0])}${last ? retry(t) : ''}`
-    : t.mode === 'council' ? renderCouncil(t) : renderPipeline(t)
+    : t.mode === 'council' ? renderCouncil(t) : t.mode === 'multi' ? renderMulti(t) : renderPipeline(t)
   return `<p class="question">${esc(t.text)}</p>${chips(t.files)}${inner}`
 }
 
@@ -271,8 +354,24 @@ const atEnd = n => n.scrollHeight - n.scrollTop - n.clientHeight < 40
 const slotsOf = t => [...(t.answers ?? []), ...(t.rounds ?? []).flatMap(r => r.answers), ...(t.steps ?? []), ...Object.values(t.chats ?? {}).flat()]
 const asksOf = t => slotsOf(t).filter(s => s.status === 'running').flatMap(s => s.asks ?? [])
 const renderKeys = t => [...asksOf(t).map(a => a.id), `${t.id}-brief`, ...(t.members ?? []).map(m => `${t.id}-${m.label}-ask`), ...(t.steps ?? []).map(s => `${t.id}-${s.id}-fb`)]
+// 监工改了流程并存好了：画布上开着这个流程的，换成新的
+let adopted = 0
+function adoptPlan(t) {
+  const at = Math.max(t?.brief?.plan?.savedAt ?? 0, t?.canvasAt ?? 0)
+  if (!at || at === adopted) return
+  adopted = at
+  const conversationId = conv.id
+  if (editor.flowId !== t.flowId || !setup.flowWorkspaces) return
+  api(`/api/flows/${t.flowId}/workspace`, { conversationId }).then(({ flow }) => {
+    if (conv?.id !== conversationId || editor.flowId !== flow.id || adopted !== at) return
+    const [f] = localizeFlows([flow])
+    editorDeps.onChange(f)
+    editor.adopt(f)
+  }).catch(() => {})
+}
 function render() {
-  const turns = conv?.turns ?? []
+  const turns = (conv?.turns ?? []).filter(t => editor.flowId ? t.flowId === editor.flowId : t.mode !== 'pipeline')
+  adoptPlan(turns.at(-1))
   const bottom = atEnd(scroll), lastTurn = turns.at(-1)
   // 还没开始：输入框放在中间靠上；开始后挪到底部
   $('main').classList.toggle('fresh', !turns.length)
@@ -280,6 +379,7 @@ function render() {
   // 和主持人梳理时，直接在主持人那里回答，免得在这里打字变成新问题
   $('#composer').hidden = Boolean(editor.flowId) || (lastTurn?.mode === 'council' && lastTurn.phase === 'brief' && lastTurn.status === 'waiting')
   $('#title').textContent = editor.flowId ? tr('流程画布') : conv?.title ?? tr('会议室')
+  placeholder()
   const asking = turns.flatMap(asksOf)
   document.title = asking.length ? `${asking.some(a => a.questions) ? tr('等你回答') : tr('等你同意')} · Roundtable` : conv?.title ? `${conv.title} · Roundtable` : 'Roundtable'
   if (!turns.length) {
@@ -319,12 +419,22 @@ const shown = new Set()
 function renderFolder() {
   const el = $('#folder')
   if (!conv) {
-    if (!el.querySelector('input')) el.innerHTML = `<button type="button" data-folder="pick" title="${tr('选一个文件夹，也可以新建')}">${tr('选择文件夹')}</button><input id="cwd" aria-label="${tr('项目文件夹')}" placeholder="${tr('项目文件夹的完整路径（可选）')}" value="${esc(prefs.cwd ?? '')}">`
+    // 流程画布每次运行默认自己新建文件夹，不沿用上次选的，免得几次运行的东西混在一起
+    const flow = editor.flowId ? 'flow' : 'chat'
+    if (!el.querySelector('input') || el.dataset.mode !== flow) {
+      el.dataset.mode = flow
+      el.innerHTML = `<button type="button" data-folder="pick" title="${tr('选一个文件夹，也可以新建')}">${tr('选择文件夹')}</button><input id="cwd" aria-label="${tr('项目文件夹')}" placeholder="${flow === 'flow' ? tr('不选就在 Roundtable/projects 里新建一个') : tr('项目文件夹的完整路径（可选）')}" value="${flow === 'flow' ? '' : esc(prefs.cwd ?? '')}">`
+    }
     return
   }
+  el.dataset.mode = ''
   const label = conv.cwd.includes('/data/workspace') ? tr('没有指定项目文件夹') : `${tr('项目：')}${conv.cwd}`
   if (el.firstChild?.dataset?.folder !== 'open') el.innerHTML = `<button type="button" data-folder="open" title="${tr('在访达中打开')}"></button>`
   if (el.firstChild.textContent !== label) el.firstChild.textContent = label
+  el.firstChild.title = conv.cwd
+  const canChoose = editor.flowId && conv.flowId === editor.flowId && !conv.turns.length
+  if (canChoose && !el.querySelector('[data-folder=change]')) el.insertAdjacentHTML('beforeend', `<button type="button" data-folder="change">${tr('选择文件夹')}</button>`)
+  if (!canChoose) el.querySelector('[data-folder=change]')?.remove()
 }
 $('#folder').addEventListener('click', e => {
   const b = e.target.closest('[data-folder]')
@@ -333,11 +443,21 @@ $('#folder').addEventListener('click', e => {
   attempt(async () => {
     b.disabled = true; b.textContent = tr('请在弹出的窗口里选')
     try {
-      const { path } = await api('/api/folder', { start: $('#cwd').value.trim(), english })
-      if (path && $('#cwd')) { $('#cwd').value = prefs.cwd = path; savePrefs(); textEl.focus() }
+      const current = conv?.id
+      const { path } = await api('/api/folder', { start: $('#cwd')?.value.trim() || conv?.cwd, english })
+      if (!path || !b.isConnected || current !== conv?.id) return
+      if (b.dataset.folder === 'change') {
+        const id = editor.flowId
+        await api(`/api/conversations/${current}/cwd`, { cwd: path })
+        if (current === conv?.id) await openFlow(id, { conversationId: current })
+        return
+      }
+      if ($('#cwd')) { $('#cwd').value = path; if (!editor.flowId) { prefs.cwd = path; savePrefs() } textEl.focus() }
     } finally { b.disabled = false; b.textContent = tr('选择文件夹') }
   })
 })
+// 会议室里手写的文件夹也记住：去画布再回来还在。画布里选的只用这一次
+$('#folder').addEventListener('input', e => { if (e.target.id === 'cwd' && !editor.flowId) { prefs.cwd = e.target.value.trim(); savePrefs() } })
 function renderSend() {
   const b = $('#send')
   b.textContent = busy() ? tr('停止') : tr('发送')
@@ -345,8 +465,30 @@ function renderSend() {
   $('#composer').classList.toggle('busy', busy())
 }
 
+// 在流程画布里，侧栏换成这个流程跑过的记录：每次运行一行，点开在画布上看
+let pinned = null // 画布上正在看的那一次运行；没点过就看这个对话最新的一次
+const runTime = at => new Date(at).toLocaleString(english ? 'en' : 'zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const RUN_STATES = { running: '正在运行', waiting: '等你确认', done: '完成', error: '出错了', cancelled: '已停止' }
+function renderRuns() {
+  const runs = conversations.flatMap(c => {
+    if (c.flowId === editor.flowId && !c.runs.length) return [{ c, t: { id: '', text: tr('未运行'), createdAt: c.createdAt } }]
+    return c.runs.filter(t => t.flowId === editor.flowId).map(t => ({ c, t }))
+  })
+    .sort((a, b) => b.t.createdAt - a.t.createdAt)
+  const shown = editor.flowId && deps().getTurn(editor.flowId)
+  const name = setup.flows.find(f => f.id === editor.flowId)?.name ?? ''
+  $('#list').innerHTML = `<div class="runs-head">${tr('我的流程')}</div>`
+    + setup.flows.map(f => `<button type="button" class="canvas-link" data-flow="${esc(f.id)}" title="${esc(f.name)}" ${editor.flowId === f.id ? 'aria-current="true"' : ''}>${esc(f.name)}</button>`).join('')
+    + `<div class="runs-head run-divider"><span>${tr('运行记录')}</span><button type="button" data-fresh-run title="${tr('下次运行开一个新对话，不接着上一次')}">${tr('新的运行')}</button></div>`
+    + (runs.map(({ c, t }) => {
+      const current = t.id ? t.id === shown?.id : c.id === conv?.id
+      const title = (t.text || name).split('\n')[0]
+      return `<div class="chat-row run-row"><button type="button" data-run-turn="${t.id}" data-run-conv="${c.id}" title="${esc(title)} · ${esc(c.cwd)}" ${current ? 'aria-current="true"' : ''}><span class="run-title">${esc(title)}</span><small>${esc(runTime(t.createdAt))}${t.status ? ' · ' + tr(RUN_STATES[t.status] ?? t.status) : ''}</small></button></div>`
+    }).join('') || `<p class="hint runs-empty">${tr('这个流程还没运行过。在下面写好要做什么，点「运行」。')}</p>`)
+}
 function renderList() {
-  $('#list').innerHTML = conversations.map(c => `<div class="chat-row"><button type="button" data-open="${c.id}" title="${esc(c.title)}" ${c.id === conv?.id ? 'aria-current="true"' : ''}>${esc(c.title)}</button><button type="button" class="del" data-del="${c.id}" aria-label="${tr('删除「')}${esc(c.title)}${english ? '”' : '」'}" title="${tr('删除')}">×</button></div>`).join('')
+  if (editor.flowId) return renderRuns()
+  $('#list').innerHTML = conversations.filter(c => !c.flowId && (c.hasChat || !c.runs.length)).map(c => `<div class="chat-row"><button type="button" data-open="${c.id}" title="${esc(c.title)}" ${c.id === conv?.id ? 'aria-current="true"' : ''}>${esc(c.title)}</button><button type="button" class="del" data-del="${c.id}" aria-label="${tr('删除「')}${esc(c.title)}${english ? '”' : '」'}" title="${tr('删除')}">×</button></div>`).join('')
 }
 
 const mcpOf = id => provider(id).mcpServers ?? []
@@ -377,17 +519,32 @@ function tuner(id, own) {
 }
 const tuneLabel = (id, t) => { const r = provider(id).capabilities?.reasoning; return [r?.models?.[t.model], r?.efforts?.[t.effort] ?? t.effort].filter(Boolean).join(' ') }
 
+function placeholder() {
+  textEl.placeholder = prefs.mode === 'council' ? tr('写下问题、背景，还有你最在意什么') : prefs.mode === 'single' ? tr('写下你的问题')
+    : followingUp() ? tr('接着问这几个 AI，它们都会收到') : tr('写下你的问题，选的几个 AI 会分别回答')
+}
+
 function renderOptions() {
   const el = $('#options'), ready = setup.providers.filter(usable), meeting = prefs.mode === 'council'
   for (const r of document.querySelectorAll('[name=mode]')) r.checked = r.value === prefs.mode
-  textEl.placeholder = meeting ? tr('写下问题、背景，还有你最在意什么') : tr('写下你的问题')
+  placeholder()
   const h = turnsEl.querySelector('.empty')
-  if (h) h.innerHTML = meeting ? `<h2>${tr('今天想讨论什么？')}</h2><p>${tr('主持人先帮你理清问题，几家 AI 讨论后给出一份建议。')}</p>` : `<h2>${tr('想问什么？')}</h2><p>${tr('只问一家，直接回答。')}</p>`
+  if (h) h.innerHTML = meeting ? `<h2>${tr('今天想讨论什么？')}</h2><p>${tr('主持人先帮你理清问题，几家 AI 讨论后给出一份建议。')}</p>`
+    : prefs.mode === 'multi' ? `<h2>${tr('想同时问几个 AI？')}</h2><p>${tr('同一个问题发给你选的几个 AI，各答各的，不用主持人。之后可以一起追问，也可以单独问其中一个。')}</p>`
+    : `<h2>${tr('想问什么？')}</h2><p>${tr('只问一家，直接回答。')}</p>`
   if (!loaded) { el.innerHTML = `<div class="ghost-field"></div><div class="ghost-field"></div><div class="ghost-field"></div><p class="cost">${tr('正在检查本机的 AI')}</p>`; return }
   const field = (name, body, cls = '') => `<div class="field ${cls}" ${cls === 'seat-field' ? 'data-seat' : ''}><span class="name">${name}</span><div class="set">${body}</div></div>`
   const pick = (name, label, value, items) => `<span class="pickone"><i class="dot ${esc(value ?? '')}"></i><select name="${name}" aria-label="${label}">${items.map(p => `<option value="${esc(p.id)}" ${p.id === value ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></span>`
   const toggle = (name, text) => `<label class="switch"><input type="checkbox" role="switch" name="${name}" ${prefs[name] ? 'checked' : ''}>${text}</label>`
   const wasOpen = el.querySelector('[data-mcp]')?.open
+  if (prefs.mode === 'multi') {
+    const list = group(), full = list.length >= MAX_MULTI
+    el.innerHTML = field(tr('问谁'), list.map((m, i) => `<span class="tuned member" data-member="${i}"><span class="chip"><i class="dot ${esc(m.provider)}"></i>${esc(memberName({ members: list }, m))}</span>${tuner(m.provider, m)}<button type="button" class="unpick" data-unpick="${i}" aria-label="${tr('去掉')} ${esc(provider(m.provider).name)}" title="${tr('去掉')}">×</button></span>`).join('') || `<span>${tr('还没选，点下面的加进来')}</span>`, 'group-field')
+      + field(tr('加一个'), ready.map(p => `<button type="button" class="chip add" data-add="${esc(p.id)}" ${full ? 'disabled' : ''} title="${tr('点一下或拖到上面加进来，同一家可以加好几次，比如换个模型')}"><i class="dot ${esc(p.id)}"></i>${esc(p.name)}</button>`).join(''))
+      + `<p class="cost ${list.length ? '' : 'bad'}">${list.length ? `${tr('每次提问会调用 AI')} ${list.length} ${tr('次，用的是你自己的订阅额度')}` : tr('至少选一个 AI')}${full ? `${english ? '. ' : '。'}${tr('最多')} ${MAX_MULTI} ${english ? '' : '个'}` : ''}</p>`
+    $('#settings').textContent = list.length ? `${tr('问')} ${list.map(m => memberName({ members: list }, m)).join(english ? ', ' : '、')}` : tr('设置')
+    return
+  }
   if (!meeting) {
     const p = ready.find(p => p.id === prefs.provider) ?? ready[0]
     el.innerHTML = p ? field(tr('问谁'), `<span class="tuned" data-tuned="${esc(p.id)}">${pick('provider', tr('问谁'), p.id, ready)}${tuner(p.id)}</span>`)
@@ -415,12 +572,13 @@ function renderOptions() {
 
 async function refreshList() { conversations = await api('/api/conversations'); renderList() }
 
-function open(c) {
+function open(c, mount) {
   source?.close()
   source = null
   conv = c
   $('#folder').textContent = ''
   turnsEl.innerHTML = ''
+  mount?.()
   render()
   renderList()
   setHash()
@@ -458,10 +616,17 @@ async function submit() {
     Object.assign(body, { min: prefs.min, max: prefs.max, brief: prefs.brief })
     if (body.participants.length < 2) throw new Error(tr('会议至少要选两家来讨论'))
   }
+  if (prefs.mode === 'multi') {
+    body.members = groupBody()
+    if (!body.members.length) throw new Error(tr('至少选一个 AI'))
+  }
+  // 多问：和上一组选的一样就是一起追问，接着各自的对话
+  const more = followingUp() && conv.turns.at(-1)
   const files = attach.take('main')
   try {
     await ensureConv()
-    await api(`/api/conversations/${conv.id}/messages`, { ...body, files: files.ids })
+    if (more) await api(`/api/conversations/${conv.id}/turns/${more.id}`, { type: 'more', text: body.text, files: files.ids })
+    else await api(`/api/conversations/${conv.id}/messages`, { ...body, files: files.ids })
   } catch (err) { files.put(); throw err }
   textEl.value = ''
   scroll.scrollTop = scroll.scrollHeight
@@ -491,6 +656,13 @@ $('#composer').addEventListener('keydown', e => {
 $('#composer').addEventListener('change', e => {
   const { name, value, checked, type } = e.target
   const picker = e.target.closest('[data-mcp]'), tuned = e.target.dataset.tune
+  const member = tuned && e.target.closest('[data-member]')
+  if (member) {
+    const list = group(), i = Number(member.dataset.member)
+    list[i] = { ...list[i], [tuned]: value }
+    prefs.group = list; savePrefs(); renderOptions()
+    return document.querySelector(`#options [data-member="${i}"] [data-tune="${tuned}"]`)?.focus()
+  }
   if (tuned) {
     const id = e.target.closest('[data-tuned]').dataset.tuned
     prefs.tune[id] = { ...prefs.tune[id], [tuned]: value } // 只记用户改过的，没改的跟着默认走
@@ -525,6 +697,22 @@ $('#composer').addEventListener('pointerdown', e => {
     onDrop(el) { if (el?.closest('#options [data-seat]')) { prefs.chair = chip.dataset.ai; savePrefs(); renderOptions() } },
   })
 })
+// 多问：点一下或拖进来加一个 AI，同一家可以加好几次；× 去掉
+const addMember = id => { const list = group(); if (list.length >= MAX_MULTI) return; prefs.group = [...list, { provider: id }]; savePrefs(); renderOptions() }
+$('#options').addEventListener('click', e => {
+  const b = e.target.closest('button')
+  if (b?.dataset.add) addMember(b.dataset.add)
+  if (b?.dataset.unpick) { const list = group(); list.splice(Number(b.dataset.unpick), 1); prefs.group = list; savePrefs(); renderOptions() }
+})
+$('#options').addEventListener('pointerdown', e => {
+  const chip = e.target.closest('[data-add]')
+  if (!chip || chip.disabled || e.button !== 0) return
+  const target = () => $('#options .group-field')
+  dragChip(e, chip, {
+    hover: el => target()?.classList.toggle('target', Boolean(el?.closest('.group-field'))),
+    onDrop(el) { if (el?.closest('#options .group-field')) addMember(chip.dataset.add) },
+  })
+})
 $('#settings').addEventListener('click', () => $('#settings').setAttribute('aria-expanded', $('#composer').classList.toggle('open')))
 $('#new').addEventListener('click', () => attempt(async () => { await leaveEditor(); open(null); textEl.focus() }))
 $('#list').addEventListener('click', e => {
@@ -540,69 +728,125 @@ $('#list').addEventListener('click', e => {
   }
   const id = e.target.closest('[data-open]')?.dataset.open
   if (id) attempt(async () => { await leaveEditor(); openById(id) })
+  // 画布里点一次运行：打开它所在的对话，画布和右边的抽屉显示那一次
+  const run = e.target.closest('[data-run-turn]')
+  if (run) openFlow(editor.flowId, { conversationId: run.dataset.runConv, turnId: run.dataset.runTurn })
+  if (e.target.closest('[data-fresh-run]')) openFlow(editor.flowId, { fresh: true })
 })
 const openById = id => open({ id, title: conversations.find(c => c.id === id)?.title ?? '', cwd: conversations.find(c => c.id === id)?.cwd ?? '', turns: [] })
 
 // ---------- 流程画布 ----------
 
 const setHash = () => history.replaceState(null, '', editor.flowId ? `#flow/${editor.flowId}/${conv?.id ?? ''}` : `#${conv?.id ?? ''}`)
-const editor = createEditor($('#editor'), {
+const deps = () => editorDeps
+const editorDeps = {
   api, attempt, notice, provider, status, renderStep, renderSupervisor, tuner, mcpPicker, mcpLabel, replace,
   getProviders: () => setup.providers.filter(usable),
   getFlows: () => setup.flows, openFlow: id => openFlow(id),
   thumbs: files => pics(files, true),
-  getTurn: id => { const t = conv?.turns.at(-1); return t?.flowId === id ? t : null },
+  getTurn: id => { const t = conv?.turns.find(x => x.id === pinned) ?? conv?.turns.at(-1); return t?.flowId === id ? t : null },
   stop: () => api(`/api/conversations/${conv.id}/cancel`, {}),
   attach, chips,
-  async start(id, text) {
-    await attach.settle('run', text)
-    const files = attach.take('run')
+  async start(id, text, key) {
+    const current = conv
+    if (editor.flowId !== id || editor.runKey !== key) throw new Error(tr('请点「新的运行」开始独立对话'))
+    await attach.settle(key, text)
+    const files = attach.take(key)
     try {
-      await ensureConv()
-      await api(`/api/conversations/${conv.id}/messages`, { mode: 'pipeline', pipeline: id, tune: tunes(), text, files: files.ids })
+      // 从旧版混合对话重新发起时，新任务也只能进入专属对话。
+      const target = current?.flowId === id ? current : (await api(`/api/flows/${id}/workspace`, { fresh: true })).conversation
+      await api(`/api/conversations/${target.id}/messages`, { mode: 'pipeline', pipeline: id, tune: tunes(), text, files: files.ids })
+      pinned = null
+      if (target !== current && conv?.id === current?.id && editor.flowId === id) {
+        await openFlow(id, { conversationId: target.id, sent: true })
+      }
     } catch (err) { files.put(); throw err }
     setHash()
+  },
+  async reply(t, type, text, key) {
+    const current = conv
+    if (current?.turns.at(-1)?.id !== t.id || editor.runKey !== key) throw new Error(tr('请点「新的运行」开始独立对话'))
+    await attach.settle(key, text)
+    const files = attach.take(key)
+    try { await api(`/api/conversations/${current.id}/turns/${t.id}`, { type, text, files: files.ids }) } catch (err) { files.put(); throw err }
   },
   onChange(flow) {
     const i = setup.flows.findIndex(f => f.id === flow.id)
     if (i < 0) setup.flows.push(flow); else setup.flows[i] = flow
     if (flow.builtin) flow.edited = true
     renderOptions()
+    renderList()
   },
   async onDelete(id) {
     setup.flows = await api('/api/flows')
     const back = setup.flows.find(f => f.id === id)
     renderOptions()
-    if (back) editor.open(back)
+    if (back) await openFlow(id, { conversationId: conv?.id })
     else { await leaveEditor(); render() }
   },
-})
-function showEditor(flow) {
-  if (!flow) return
-  prefs.pipeline = flow.id; savePrefs(); renderOptions(); notice('')
-  scroll.hidden = true
-  $('#editor').hidden = false
-  $('#composer').hidden = true // 先腾出地方，画布才能按真实大小摆卡片
-  editor.open(flow)
-  $('#flows').setAttribute('aria-current', 'true')
-  motion.editorShown($('#editor'))
-  render(); setHash()
 }
+const editor = createEditor($('#editor'), editorDeps)
+// 静态页面可能先于后台更新。此时能回到正在运行的旧任务，不能混用旧接口新建对话。
+async function loadWorkspace(id, opts) {
+  if (setup.flowWorkspaces) return api(`/api/flows/${id}/workspace`, opts)
+  const hits = conversations.filter(c => c.runs?.some(t => t.flowId === id))
+  const old = hits.find(c => c.id === opts.conversationId) ?? hits[0]
+  if (!old || opts.fresh) throw new Error(tr('后台更新后才能新建独立画布，请先完成正在运行的任务'))
+  return { conversation: { ...old, turns: [] }, flow: setup.flows.find(f => f.id === id) }
+}
+
+// 画布和对话一起切换。快速点多个流程时只接受最后一次的响应。
+let navigation = 0
+const openFlow = (id, { fresh = false, conversationId, turnId, carry = '', sent = false } = {}) => attempt(async () => {
+  if (editor.busy && !sent) throw new Error(tr('正在发送，请稍后再切换'))
+  const token = ++navigation
+  await ready
+  if (token !== navigation || !id) return
+  const root = $('#editor')
+  document.activeElement?.blur()
+  root.inert = true
+  try {
+    await editor.flush()
+    if (token !== navigation) return
+    const [{ conversation: c, flow }, list] = await Promise.all([
+      loadWorkspace(id, { fresh, conversationId }), api('/api/flows'),
+    ])
+    if (token !== navigation) return
+    await editor.close()
+    if (token !== navigation) return
+    setup.flows = list
+    const [current] = localizeFlows([flow])
+    pinned = c.turns.find(t => t.flowId === id && t.id === turnId)?.id ?? c.turns.findLast(t => t.flowId === id)?.id ?? null
+    const latest = c.turns.findLast(t => t.flowId === id)
+    adopted = Math.max(latest?.brief?.plan?.savedAt ?? 0, latest?.canvasAt ?? 0)
+    prefs.pipeline = id; savePrefs(); notice('')
+    scroll.hidden = true
+    $('#composer').hidden = true
+    $('#flows').setAttribute('aria-current', 'true')
+    const key = 'run:' + id + ':' + c.id + (pinned && pinned !== c.turns.at(-1)?.id ? ':' + pinned : '')
+    open(c, () => editor.open(current, key, carry))
+    motion.editorShown(root)
+    await refreshList()
+  } finally { if (token === navigation) root.inert = false }
+})
 async function leaveEditor() {
+  navigation++
+  $('#editor').inert = false
   if (!editor.flowId) return
   await editor.close()
   notice('')
   scroll.hidden = false
   $('#flows').removeAttribute('aria-current')
-  render(); setHash()
+  pinned = null
+  open(null)
 }
-const openFlow = id => attempt(async () => { await ready; if (editor.flowId) await editor.close(); showEditor(setup.flows.find(f => f.id === id)) })
 const newFlow = () => attempt(async () => {
   await ready
-  const flow = await api('/api/flows', { name: `${tr('流程')} ${setup.flows.length + 1}` })
-  setup.flows.push(flow)
-  if (editor.flowId) await editor.close()
-  showEditor(flow)
+  if (!setup.flowWorkspaces) throw new Error(tr('后台更新后才能新建独立画布，请先完成正在运行的任务'))
+  let n = setup.flows.length + 1
+  while (setup.flows.some(f => f.name === `${tr('流程')} ${n}`)) n++
+  const flow = await api('/api/flows', { name: `${tr('流程')} ${n}` })
+  await openFlow(flow.id)
 })
 $('#flows').addEventListener('click', async () => {
   if (editor.flowId || !await ready.then(() => true, () => false)) return
@@ -639,29 +883,41 @@ async function sendAnswers(form, skip) {
     try { await api(path, { ...body, answers, files: files.ids }) } catch (err) { files.put(); throw err }
   })
 }
-const act = (el, body) => attempt(() => api(`/api/conversations/${conv.id}/turns/${el.closest('[data-turn]').dataset.turn}`, body))
+const act = (el, body) => attempt(async () => {
+  const turn = el.closest('[data-turn]').dataset.turn
+  // 画布上刚改的还在等着存，先存上：开始时服务器按画布上的样子跑
+  if (body.type === 'skipStep') await editor.flush()
+  if ((body.type === 'approve' && !body.step) || body.type === 'plan') await editor.flush().catch(() => {})
+  return api(`/api/conversations/${conv.id}/turns/${turn}`, body)
+})
 $('main').addEventListener('click', e => {
   const b = e.target.closest('button')
   if (!b) return
+  if (b.dataset.choice) { b.closest('.consent').querySelectorAll('button').forEach(x => { x.disabled = true }); return act(b, { type: 'answer', ask: b.dataset.ask, choice: b.dataset.choice }) }
   if (b.dataset.answer) { b.closest('.consent').querySelectorAll('button').forEach(x => { x.disabled = true }); return act(b, { type: 'answer', ask: b.dataset.ask, yes: b.dataset.answer === 'yes' }) }
   if (b.dataset.option) { const input = b.closest('.inquiry-item').querySelector('.grow'); input.value = b.dataset.option; fit(input); return input.focus() }
   if (b.dataset.inquire) return sendAnswers(b.closest('[data-inquiry]'), b.dataset.inquire === 'skip')
   if (b.dataset.view) { $('#viewer img').src = b.dataset.view; $('#viewer').showModal() }
+  if (b.dataset.handoff) return handoff(conv.turns.find(t => t.id === b.dataset.handoff))
   if (b.dataset.own) {
     // 自己写了就不算选上面的方案，把勾去掉
     if (b.previousElementSibling.value.trim()) for (const r of b.closest('fieldset').querySelectorAll('input[type=radio]')) r.checked = false
     act(b, { type: 'decide', index: Number(b.dataset.own), choice: b.previousElementSibling.value })
   }
+  if (b.dataset.act === 'skipStep' && !confirm(tr('从画布移除这个任务，连接前后步骤并继续运行？'))) return
   if (b.dataset.act === 'revise') sendRow(b, { type: 'revise', step: stepOf(b) }, 'feedback')
   else if (b.dataset.act === 'brief') sendRow(b, { type: 'brief' }, 'text')
-  else if (b.dataset.act === 'chat') {
+  else if (b.dataset.act === 'more') {
+    b.closest('.pane').querySelector('.pane-body').scrollTop = 1e9
+    sendRow(b, { type: 'more', member: b.dataset.member }, 'text')
+  } else if (b.dataset.act === 'chat') {
     b.closest('.pane').querySelector('.pane-body').scrollTop = 1e9
     sendRow(b, { type: 'chat', member: b.dataset.member, tune: tunes() }, 'text')
   } else if (b.dataset.act === 'rethink') {
     // 写了还没点「就这么定」的也一起带上
     const drafts = Object.fromEntries([...b.closest('.split').querySelectorAll('[data-split]')].map(f => [f.dataset.split, f.querySelector('.grow').value.trim()]).filter(([, v]) => v))
     act(b, { type: 'rethink', drafts })
-  } else if (b.dataset.act) act(b, { type: b.dataset.act, step: stepOf(b) })
+  } else if (b.dataset.act) act(b, { type: b.dataset.act, step: stepOf(b), ...b.dataset.use && { use: b.dataset.use === '1' } })
 })
 turnsEl.addEventListener('change', e => {
   if (e.target.type !== 'radio') return
@@ -681,7 +937,7 @@ $('main').addEventListener('keydown', e => {
     const inputs = [...form.querySelectorAll('.grow')], next = inputs[inputs.indexOf(e.target) + 1]
     return next ? next.focus() : sendAnswers(form)
   }
-  e.target.closest('.row').querySelector('[data-own], [data-act=revise], [data-act=brief], [data-act=chat]')?.click()
+  e.target.closest('.row').querySelector('[data-own], [data-act=revise], [data-act=brief], [data-act=chat], [data-act=more]')?.click()
 })
 $('#viewer').addEventListener('click', () => $('#viewer').close())
 
@@ -737,11 +993,12 @@ attempt(async () => {
   for (const r of document.querySelectorAll('[name=mode]')) r.checked = r.value === prefs.mode
   renderOptions()
   if (!location.hash.slice(1)) motion.intro()
-  ready = Promise.all([api('/api/setup'), refreshList()]).then(([s]) => { setup = s; loaded = true; $('#restart').hidden = !s.stale })
+  ready = Promise.all([api('/api/setup'), refreshList()]).then(([s]) => { setup = s; loaded = true; $('#restart').hidden = !s.stale || conversations.some(c => c.status === 'running') })
   await ready
   $('#providers').innerHTML = setup.providers.map(p => `<div title="${esc(p.version ?? '')}">${dot(`${p.id}${usable(p) ? '' : ' off'}`)} ${esc(p.name)}${usable(p) ? (p.subscription ? ` ${tr('· Codex 订阅')}` : '') : `${english ? ' · ' : '：'}${esc(statusText(p.hint) ?? tr('不可用'))}`}</div>`).join('')
   renderOptions(); motion.optionsReady()
   const [, flowId, convId] = location.hash.match(/^#flow\/([^/]+)\/(.*)$/) ?? [null, null, location.hash.slice(1)]
-  if (conversations.some(c => c.id === convId)) openById(convId)
-  if (flowId) openFlow(decodeURIComponent(flowId))
+  const saved = conversations.find(c => c.id === convId)
+  if (flowId || saved?.flowId) await openFlow(flowId ? decodeURIComponent(flowId) : saved.flowId, { conversationId: convId })
+  else if (saved) openById(convId)
 })

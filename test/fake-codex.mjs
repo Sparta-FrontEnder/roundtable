@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 if (process.argv[2] === 'app-server') {
@@ -7,9 +7,17 @@ if (process.argv[2] === 'app-server') {
   const { createInterface } = await import('node:readline')
   const say = o => console.log(JSON.stringify(o)), wait = ms => new Promise(r => setTimeout(r, ms))
   const conf = process.argv.slice(3)
+  const record = event => {
+    if (process.env.FAKE_THREADS) appendFileSync(process.env.FAKE_THREADS, JSON.stringify(event) + '\n')
+  }
   let thread, mode
   for await (const line of createInterface({ input: process.stdin })) {
     const m = JSON.parse(line), p = m.params ?? {}
+    // 改项目文件夹外面的文件：OUTSIDE:<路径> 先问，回答写进结果
+    if (m.id === 98 && !m.method) {
+      say({ method: 'item/completed', params: { item: { id: 'o', type: 'agentMessage', text: `outside:${m.result?.decision}` } } })
+      say({ method: 'turn/completed', params: { threadId: thread, turn: { id: 't1', status: 'completed' } } }); process.exit()
+    }
     if (m.id === 99 && !m.method) {
       say({ method: 'item/completed', params: { item: { id: 'e', type: 'agentMessage', text: `elicit:${m.result?.action}` } } })
       say({ method: 'turn/completed', params: { threadId: thread, turn: { id: 't1', status: 'completed' } } }); process.exit()
@@ -19,10 +27,17 @@ if (process.argv[2] === 'app-server') {
       say({ method: 'app/list/updated', params: { data: [{ id: 'connector_drive', name: 'Google Drive', isAccessible: true }, { id: 'connector_openai_x', name: '内部', isAccessible: true }] } })
       if (p.forceRefetch) say({ id: m.id, result: { data: [{ id: 'connector_drive', name: 'Google Drive', isAccessible: true }, { id: 'connector_gmail', name: 'Gmail', isAccessible: true }, { id: 'other', name: '没连', isAccessible: false }] } })
     }
+    if (['thread/name/set', 'thread/archive', 'thread/unarchive'].includes(m.method)) {
+      record({ method: m.method, ...p })
+      if (m.method === 'thread/archive' && process.env.FAKE_ARCHIVE_ERROR) say({ id: m.id, error: { message: 'archive failed' } })
+      else say({ id: m.id, result: {} })
+      process.exit()
+    }
     if (m.method === 'thread/start' || m.method === 'thread/resume') {
       if (process.env.FAKE_NO_SERVER) { say({ id: m.id, error: { code: -32601, message: 'method not found' } }); continue }
       mode = m.method === 'thread/resume' ? 'resume' : 'start'
       thread = p.threadId ?? randomUUID()
+      record({ method: m.method, threadId: thread, ephemeral: p.ephemeral })
       say({ id: m.id, result: { thread: { id: thread } } })
     }
     if (m.method !== 'turn/start') continue
@@ -30,6 +45,20 @@ if (process.argv[2] === 'app-server') {
     const prompt = p.input.find(i => i.type === 'text').text, images = p.input.filter(i => i.type === 'localImage').map(i => `--image=${i.path}`)
     const item = (type, extra) => ({ id: randomUUID(), type, ...extra })
     const done = (status, error) => { say({ method: 'turn/completed', params: { threadId: thread, turn: { id: 't1', status, error } } }); process.exit() }
+    const schema = p.outputSchema?.required ?? []
+    const plan = { change: false, steps: [], why: '' }
+    const fixtures = {
+      settled: { settled: true, focus: [], note: '' },
+      consensus: { summary: '总结', consensus: [], supplements: [], disagreements: [] },
+      questions: { message: '梳理', questions: [], topic: '议题', ...(schema.includes('plan') && { plan, folder: '' }) },
+      pass: { pass: true, comment: '完成', feedback: '' },
+      redo: { message: '答复', redo: [], plan },
+    }
+    const result = fixtures[schema.find(k => Object.hasOwn(fixtures, k))]
+    if (result) {
+      say({ method: 'item/completed', params: { item: item('agentMessage', { text: JSON.stringify(result) }) } })
+      done('completed')
+    }
     if (prompt.includes('CODEX_FAIL')) done('failed', { message: '模型不可用' })
     if (prompt.includes('image_gen') && !prompt.includes('NO_IMAGE')) {
       const dir = join(process.env.CODEX_HOME, 'generated_images', thread)
@@ -57,7 +86,12 @@ if (process.argv[2] === 'app-server') {
     else await stream('agentMessage', `codex收到[app-server ${mode} ${conf.join(' ')} -m ${p.model} effort=${p.effort}${p.outputSchema ? ' schema' : ''} ${images.join(' ')}] ${prompt}`, 'item/agentMessage/delta')
     if (prompt.includes('APP_WRITE')) say({ method: 'item/completed', params: { item: item('mcpToolCall', { server: 'codex_apps', tool: 'google_drive.update_file', status: 'failed', error: { message: 'MCP tool call requires approval, but approval policy is never' } }) } })
     // 后台里没人能点同意：Roundtable 应该拒绝，不能卡住
-    if (prompt.includes('ELICIT')) say({ id: 99, method: 'mcpServer/elicitation/request', params: {} })
+    const outside = prompt.match(/OUTSIDE:(\S+)/)?.[1]
+    if (outside) {
+      const change = item('fileChange', { changes: [{ path: outside, kind: 'add' }] })
+      say({ method: 'item/started', params: { item: change } })
+      say({ id: 98, method: 'item/fileChange/requestApproval', params: { itemId: change.id, threadId: thread, turnId: 't1', startedAtMs: 0 } })
+    } else if (prompt.includes('ELICIT')) say({ id: 99, method: 'mcpServer/elicitation/request', params: {} })
     else done('completed')
   }
   await new Promise(() => {})

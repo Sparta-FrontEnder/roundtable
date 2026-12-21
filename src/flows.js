@@ -23,7 +23,7 @@ export function normalize(f) {
   const nodes = (Array.isArray(f?.nodes) ? f.nodes : []).filter(n => okId(n?.id)).slice(0, 60).map(n => ({
     id: n.id, title: str(n.title, 60), prompt: str(n.prompt, 20_000),
     provider: Object.hasOwn(adapters, n.provider ?? '') ? n.provider : null,
-    x: num(n.x), y: num(n.y), image: Boolean(n.image), confirm: Boolean(n.confirm), write: Boolean(n.write), browser: Boolean(n.browser),
+    x: num(n.x), y: num(n.y), image: Boolean(n.image), ...checkFields(n), write: Boolean(n.write), browser: Boolean(n.browser),
     ...tuneOf(n.provider, n),
     mcpServers: (Array.isArray(n.mcpServers) ? n.mcpServers : []).filter(s => typeof s === 'string' && /^[\w-]+$/.test(s)),
   }))
@@ -34,9 +34,17 @@ export function normalize(f) {
     return ids.has(e?.from) && ids.has(e?.to) && e.from !== e.to && !seen.has(key) && seen.add(key)
   }).map(({ from, to }) => ({ from, to }))
   return { name: str(f?.name, 60) || '未命名流程', placeholder: str(f?.placeholder, 200),
-    supervisor: Object.hasOwn(adapters, f?.supervisor ?? '') ? f.supervisor : null, supervisorTune: tuneOf(f?.supervisor, f?.supervisorTune), nodes, edges }
+    supervisor: Object.hasOwn(adapters, f?.supervisor ?? '') ? f.supervisor : null, supervisorTune: tuneOf(f?.supervisor, f?.supervisorTune),
+    // 监工的权限：ask 改流程先问用户 | auto 改完直接开始 | step 每个任务检查完都等用户
+    approval: APPROVALS.includes(f?.approval) ? f.approval : 'ask', nodes, edges }
 }
 
+export const APPROVALS = ['ask', 'auto', 'step']
+// 每个任务做完怎么确认：auto 监工检查过就往下走 | me 等用户确认 | none 不检查直接往下走
+// 以前只有「做完等我确认」一个勾，confirm 留着给旧数据和旧代码用
+export const CHECKS = ['auto', 'me', 'none']
+export function checkOf(n) { return ['auto', 'me', 'none'].includes(n?.check) ? n.check : n?.confirm ? 'me' : 'auto' }
+function checkFields(n) { const check = checkOf(n); return { check, confirm: check === 'me' } }
 export const parentsOf = (g, id) => g.edges.filter(e => e.to === id).map(e => e.from)
 export function descendantsOf(g, id) {
   const out = new Set(), todo = [id]
@@ -61,7 +69,8 @@ export function sortNodes(g) {
 
 // 运行前检查，返回第一个问题，没问题返回 null
 export function problem(g) {
-  if (!g.nodes.length) return '画布上还没有任务'
+  // 有监工的空画布可以跑：监工梳理需求时自己把任务排出来
+  if (!g.nodes.length) return adapters[g.supervisor] ? null : '画布上还没有任务。可以拖一个 AI 上来，或者放一个监工让它来排'
   for (const n of g.nodes) {
     const name = `「${n.title || '未命名任务'}」`, a = adapters[n.provider]
     if (!a) return `${name}还没有分配 AI`

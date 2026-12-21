@@ -41,6 +41,10 @@ Choose **Direct**, select GPT or Claude, then choose the reasoning level next to
 
 ![Direct mode showing a three-shot guide, GPT reasoning level, file permissions and connected tools](docs/screenshots/direct.png)
 
+### Ask several assistants
+
+To see how several assistants answer without a host summary, choose **Ask several**. Under **Assistant**, pick 1 to 6 assistants: click one under **Add**, or drag it up. You can add the same assistant more than once (for example, one Claude on Opus and one on Sonnet), and each gets its own model and reasoning level. Click × to remove one. Each assistant answers in its own column. The main input box sends a follow-up to all of them, and each continues its own conversation. The small box under a column asks only that assistant. If you change the selection, your next message starts a new group.
+
 ### Compare two plans
 
 Choose **Council**. Select a host and participants. For one round, set both round controls to **1**. Leave **Refine my question** off to send the prompt directly. Turn it on if you want the host to draft a brief for you to review before selecting **Start discussion**.
@@ -57,6 +61,8 @@ The host’s recommendation appears in blue. The yellow panel shows where the an
 
 To get a revised answer, click **Discuss again with my replies**. The host passes your choices and notes to the assistants. Notes can include uncertainty or your real goal. The assistants reconsider for one more round, and the host writes a new summary. The previous summary stays available for comparison.
 
+Once there is a conclusion, click **Send to a workflow** under the summary. The conclusion and your decisions go into the workflow brief, and the reviewer plans the tasks.
+
 ![The host recommends three stops and presents the two timing options for a decision](docs/screenshots/decision.png)
 
 ## Workflows
@@ -67,11 +73,17 @@ Open **Workflows** and choose **New workflow** to start from scratch. Drag an as
 
 The bundled **Mockup to Figma** example asks GPT to make a mockup, pauses for approval, then hands it to Claude to build an editable file. The second step requires Figma MCP configured in Claude Code. The screenshot shows the setup before the workflow runs.
 
-- Enable **Wait for my approval** to review or revise an output before the next step begins.
+- Each workflow has its own canvas, chat and project folder under `projects/`. Select a workflow in the sidebar to see its runs. **New run** keeps the task layout and starts a separate chat and folder. Starting another round in the same run keeps its chat and folder. Before the first message you can choose an existing folder that is separate from other workflows. Generated images also get a copy in the project folder. Older runs and their original files remain in place.
+- Under **When done** on each card, pick how the task is checked: **Reviewer checks it** (the reviewer checks it and moves on if it passes), **Wait for me** (it stops so you can review or ask for a redo before the next step), or **No check** (it moves straight on).
 - Add a **Reviewer** to refine the brief and check each result. The reviewer can request up to two automatic revisions per task.
+- With a reviewer, the canvas can start empty: describe the job in the side panel and the reviewer lays out and connects the task cards.
+- While refining the brief, the reviewer can also rework the flow: it can add missing tasks and rewrite each task's instructions. It connects the cards and sets how each task is checked. As soon as it finishes, the new flow appears on the canvas (nothing runs yet), with a list of what changed. Click **Undo reviewer's changes** if you don't like it, or keep editing the canvas. Starting uses whatever is on the canvas. Next to the reviewer, pick **Ask before changing the flow** (default, waits for you to start), **Auto-approve** (starts right away unless it has questions), or **Wait for me after each task** (pauses after every check).
+- With a reviewer, the box at the bottom of the side panel adapts. While the reviewer waits for your answer, what you type goes to the reviewer. After a run, or while a task waits for you, describe what is wrong: the reviewer works out which task caused it and redoes only that task and the ones after it. Tasks you confirmed stay as they are. If you change what a task should produce (for example, three separate character images instead of a full-page mockup), the reviewer replaces that card's instructions with the new task. The canvas always shows the latest task, and checks use it. Earlier versions keep the task they were made for. Small fixes leave the instructions unchanged. To run everything again, click **Start over**.
 - Move, resize or collapse the side panel. Use **View result** to inspect an individual task. Custom workflows are saved under `data/flows/`.
 
 ## Settings and usage
+
+Roundtable aims to keep one main thread per chat in Codex Recents, titled **Roundtable ·** followed by the chat title. One-off reviews and summaries use temporary threads. Other GPT tasks may appear while running. Roundtable archives them afterward and restores their individual context for edits or follow-ups. View the full exchange in Roundtable. Existing threads are left alone. Older CLIs without archive support may leave extra entries in Recents.
 
 | Setting | What it controls |
 | --- | --- |
@@ -87,7 +99,7 @@ A question card can appear during a direct chat, a discussion, a follow-up or a 
 
 ### Files and tools
 
-- **Project folder.** Choose the folder before starting a chat: **Choose folder** opens the macOS picker, where you can also create a new one. Once a chat has started, click the project path to open it in Finder. Assistants can read it. Direct chats and workflow tasks can optionally edit files. With no folder selected, the workspace is `data/workspace/`. Claude can edit files, while GPT can also run sandboxed commands. Council discussions do not edit project files.
+- **Project folder.** Choose the folder before starting a chat: **Choose folder** opens the macOS picker, where you can also create a new one. Once a chat has started, click the project path to open it in Finder. Assistants can read it. Each workflow run gets its own project folder, so runs never mix. Roundtable creates a folder under `projects/` using the workflow name and adds a number if needed. Click **Choose folder** to use an existing folder for that run instead. **New run** creates another folder, while starting over within the same run keeps it. Every task can create and edit files in the project folder. Reading other files needs no approval, but changing files outside the project folder asks you first, with **Allow once**, **Allow this folder for this session**, or **Deny**. Direct chats can optionally edit files; with no folder selected, the workspace is `data/workspace/`. Claude can edit files, while GPT can also run sandboxed commands and asks before running one outside the sandbox. Council discussions do not edit project files.
 - **Attachments.** Use **Attach**, drag a file, paste a screenshot or enter a path. For folders, enter the path. Images, PDFs, Word, modern Excel, PowerPoint, text and code are supported up to 50 MB per file. Scanned PDFs use up to 10 pages. Some conversions, including iPhone photos and legacy Word, require macOS. Legacy `.xls`, audio and video are unsupported.
 - **Connected tools.** Connect a service in [Claude](https://claude.ai/customize/connectors) or [ChatGPT](https://chatgpt.com/apps), then open **Tools → Connect Gmail or other services → Check again**. Select only the tools needed. For connected account services, Claude asks before sending or changing anything. GPT has read-only access.
 - **Chrome.** Only Claude supports browser control here. It requires the Claude Chrome extension. Review each request before selecting **Allow once**. Only one task can use Chrome at a time.

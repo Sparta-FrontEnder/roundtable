@@ -1,4 +1,4 @@
-import { dirname } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { COMPACT_AT, failure, findBinary, parseJson, runProcess, sourceOf } from '../proc.js'
 
 // 用官方的简称，永远是那一档的最新版
@@ -9,8 +9,11 @@ const reasoning = {
 
 const bin = () => findBinary('claude', { env: 'ROUNDTABLE_CLAUDE_BIN' })
 const READ_TOOLS = ['Read', 'Grep', 'Glob', 'WebSearch']
-// 没有给 Bash：它不受文件夹限制。Edit / Write 出了工作目录会被自动拒绝
+// 没有给 Bash：它不受文件夹限制。Edit / Write 出了工作目录会先问用户
 const WRITE_TOOLS = ['Edit', 'Write']
+const FOLDER_RULES = `
+
+你可以在当前工作目录（项目文件夹）里新建、修改文件。要改这个文件夹外面的文件，会先问用户；用户拒绝了就停下来说明情况，不要换别的办法绕过。读文件不用问。`
 const MCP_TOOLS = ['Skill', 'ToolSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool']
 
 const CHROME = 'mcp__claude-in-chrome__'
@@ -69,7 +72,7 @@ function describeTool(name, input = {}) {
   return what ? `${what[0]} ${clip(what[1] ?? '', 160)}` : `使用 ${name.replace(/^mcp__/, '').replace('__', ' · ')}`
 }
 
-const mustAsk = req => Boolean(req.browser || req.mcpServers?.some(isAccount))
+const mustAsk = req => Boolean(req.browser || req.mcpServers?.some(isAccount) || req.access === 'write')
 
 export function buildArgs(req) {
   const write = req.access === 'write', mcp = req.mcpServers ?? [], account = mcp.filter(isAccount)
@@ -92,7 +95,7 @@ export function buildArgs(req) {
   if (req.access === 'none') args.push('--tools', '')
   else {
     args.push('--tools', [...READ_TOOLS, ...(write ? WRITE_TOOLS : []), ...(mcp.length ? MCP_TOOLS : req.browser ? ['ToolSearch'] : [])].join(','),
-      '--allowedTools', ['WebSearch', ...(mcp.length ? MCP_TOOLS : req.browser ? ['ToolSearch'] : []), ...mcp.filter(s => !isAccount(s)).map(s => `mcp__${s}`)].join(','))
+      '--allowedTools', [...READ_TOOLS, ...(mcp.length ? MCP_TOOLS : req.browser ? ['ToolSearch'] : []), ...mcp.filter(s => !isAccount(s)).map(s => `mcp__${s}`)].join(','))
   }
   if (dirs.length) args.push('--add-dir', ...dirs)
   return args
@@ -133,11 +136,23 @@ export default {
 
     if (req.mcpServers?.some(isAccount)) prompt += SERVICE_RULES
 
+    if (req.access === 'write') prompt += FOLDER_RULES
+
     const talk = mustAsk(req)
     let result = null, stdin = null, page, used = 0, draft
     const reply = (id, response) => stdin.write(`${JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: id, response } })}\n`)
     async function permission({ request_id: id, request: r }) {
       let yes = false
+      // 项目文件夹外面的文件：读直接放行，改要问用户
+      if (READ_TOOLS.includes(r.tool_name)) return reply(id, { behavior: 'allow', updatedInput: r.input })
+      if (req.access === 'write' && WRITE_TOOLS.includes(r.tool_name) && typeof r.input?.file_path === 'string') {
+        const file = resolve(req.cwd ?? '/', r.input.file_path)
+        const inside = req.cwd && `${file}/`.startsWith(`${req.cwd.replace(/\/+$/, '')}/`)
+        const choice = inside || req.granted?.(file) ? 'session'
+          : await req.onFolder?.({ folder: dirname(file), path: file, action: r.tool_name === 'Write' ? 'write' : 'edit' }).catch(() => 'deny')
+        return reply(id, ['once', 'session'].includes(choice) ? { behavior: 'allow', updatedInput: r.input }
+          : { behavior: 'deny', message: '用户不同意改项目文件夹外面的这个文件。不要换别的办法绕过，停下来说明情况。' })
+      }
       // 除了 Chrome 和选中的账号服务，其他没放行的一律拒绝
       const service = req.mcpServers?.find(s => isAccount(s) && r.tool_name?.startsWith(`mcp__${s}__`))
       if (service) {

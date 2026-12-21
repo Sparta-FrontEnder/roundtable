@@ -7,6 +7,8 @@ export const ROOT = resolve(import.meta.dirname, '..')
 export const DATA = process.env.ROUNDTABLE_DATA || join(ROOT, 'data')
 export const filesDir = id => join(DATA, 'files', id)
 export const defaultCwd = join(DATA, 'workspace')
+// 流程画布每次运行自己新建的项目文件夹放这里
+export const projectsDir = process.env.ROUNDTABLE_PROJECTS || join(ROOT, 'projects')
 
 export class BadRequest extends Error {}
 
@@ -40,12 +42,24 @@ export async function load() {
 export const get = id => convs.get(id)
 export const list = () => [...convs.values()]
   .sort((a, b) => b.updatedAt - a.updatedAt)
-  .map(({ id, title, cwd, updatedAt, turns }) => ({ id, title, cwd, updatedAt, status: turns.at(-1)?.status }))
+  .map(({ id, title, cwd, createdAt, updatedAt, turns, flowId }) => ({ id, title, cwd, createdAt, updatedAt, flowId,
+    hasChat: turns.some(t => t.mode !== 'pipeline'), status: turns.at(-1)?.status,
+    // 流程画布的运行记录：在画布里侧栏按流程列出来
+    runs: turns.filter(t => t.mode === 'pipeline').map(t => ({ id: t.id, flowId: t.flowId, text: t.text, status: t.status, createdAt: t.createdAt })) }))
 
 export function create(cwd) {
   const now = Date.now()
   const conv = { id: randomUUID(), title: '新对话', cwd, createdAt: now, updatedAt: now, sessions: {}, turns: [] }
   convs.set(conv.id, conv)
+  return conv
+}
+
+// 新画布还没发送第一句话，也要能在刷新或重启后打开同一个对话。
+export async function createForFlow(flow, cwd) {
+  const conv = create(cwd)
+  conv.flowId = flow.id
+  conv.title = flow.name
+  try { await write(conv) } catch (err) { convs.delete(conv.id); throw err }
   return conv
 }
 

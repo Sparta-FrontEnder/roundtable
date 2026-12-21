@@ -60,7 +60,8 @@ export function createAttach({ api, notice, onChange }) {
     const key = keyOf(e.target)
     if (!key) return
     clearTimeout(timers.get(key))
-    timers.set(key, setTimeout(() => findPaths(key, e.target.value), 400))
+    const value = e.target.value
+    timers.set(key, setTimeout(() => findPaths(key, value), 400))
   })
   document.addEventListener('paste', e => {
     const key = keyOf(e.target), files = [...e.clipboardData?.files ?? []]

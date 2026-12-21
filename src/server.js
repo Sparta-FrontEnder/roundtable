@@ -4,8 +4,9 @@ import { createServer } from 'node:http'
 import { homedir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
 import { adapters } from './adapters/index.js'
-import { act, cancel, isBusy, send } from './engine.js'
+import { act, cancel, forgetGrants, isBusy, send, setFolder } from './engine.js'
 import { fromPath, fromUpload, imagePath } from './files.js'
+import { openWorkspace, workspaceFlow, chooseWorkspaceFolder } from './workspaces.js'
 import { createFlow, deleteFlow, listFlows, saveFlow } from './flows.js'
 import { pickFolder, showFolder } from './folder.js'
 import { killAll } from './proc.js'
@@ -78,7 +79,7 @@ async function handle(req, res) {
   if (req.method === 'GET' && page(pathname)) return file(res, join(store.ROOT, 'public', page(pathname)))
   if (route === 'GET /api/setup') {
     const [providers, flows, old] = await Promise.all([detect(), listFlows(), stale()])
-    return json(res, { providers, flows, stale: old })
+    return json(res, { providers, flows, flowWorkspaces: true, stale: old })
   }
   // 网页用它判断后台有没有重启过：重启了就提示刷新，换上新版网页
   if (route === 'GET /api/version') return json(res, { startedAt })
@@ -88,7 +89,16 @@ async function handle(req, res) {
   const up = req.method === 'GET' && pathname.match(/^\/uploads\/([\w-]+)\/(\d+)$/)
   if (up) return file(res, await imagePath(up[1], up[2]) ?? '')
   if (route === 'GET /api/flows') return json(res, await listFlows())
-  if (route === 'POST /api/flows') return json(res, await createFlow(await body(req)))
+  if (route === 'POST /api/flows') {
+    const flow = await createFlow(await body(req))
+    await openWorkspace(flow.id)
+    return json(res, flow)
+  }
+  const space = req.method === 'POST' && pathname.match(/^\/api\/flows\/([\w-]{1,64})\/workspace$/)
+  if (space) {
+    const conversation = await openWorkspace(space[1], await body(req))
+    return json(res, { conversation, flow: await workspaceFlow(conversation, space[1]) })
+  }
   const fl = req.method === 'POST' && pathname.match(/^\/api\/flows\/([\w-]{1,64})(\/delete)?$/)
   if (fl) return json(res, fl[2] ? (await deleteFlow(fl[1]), {}) : await saveFlow(fl[1], await body(req)))
   if (route === 'POST /api/folder') {
@@ -102,7 +112,7 @@ async function handle(req, res) {
   const img = pathname.match(/^\/files\/([\w-]+)\/([\w-]+\.\w+)$/)
   if (img && req.method === 'GET') return file(res, join(store.filesDir(img[1]), img[2]))
 
-  const m = pathname.match(/^\/api\/conversations\/([\w-]+)(?:\/(events|messages|cancel|delete|folder|turns\/([\w-]+)))?$/)
+  const m = pathname.match(/^\/api\/conversations\/([\w-]+)(?:\/(events|messages|cancel|delete|folder|cwd|turns\/([\w-]+)))?$/)
   const conv = m && store.get(m[1])
   if (!conv) return json(res, { error: '没有这个对话' }, 404)
   const sub = m[3] ? 'turn' : m[2]
@@ -116,14 +126,25 @@ async function handle(req, res) {
     req.on('close', () => { off(); clearInterval(beat) })
     return
   }
-  if (req.method === 'POST' && sub === 'messages') return json(res, { id: (await send(conv, await body(req))).id })
+  if (req.method === 'POST' && sub === 'messages') {
+    const data = await body(req)
+    if (data.mode === 'pipeline' && !conv.flowId) throw new BadRequest('请刷新页面，在独立的流程画布中开始')
+    return json(res, { id: (await send(conv, data)).id })
+  }
   if (req.method === 'POST' && sub === 'folder') { await showFolder(conv.cwd); return json(res, {}) }
+  if (req.method === 'POST' && sub === 'cwd') {
+    const dir = await checkDir((await body(req)).cwd)
+    if (conv.flowId) await chooseWorkspaceFolder(conv, dir)
+    else setFolder(conv, dir)
+    return json(res, conv)
+  }
   if (req.method === 'POST' && sub === 'cancel') { cancel(conv.id); return json(res, {}) }
   if (req.method === 'POST' && sub === 'delete') {
     cancel(conv.id) // 还在跑就先停下
     for (let i = 0; i < 60 && isBusy(conv.id); i++) await new Promise(r => setTimeout(r, 100))
     if (isBusy(conv.id)) throw new BadRequest('这个会话还没停下来，过几秒再删')
     await store.remove(conv)
+    forgetGrants(conv.id)
     return json(res, {})
   }
   if (req.method === 'POST' && sub === 'turn') { await act(conv, m[3], await body(req)); return json(res, {}) }

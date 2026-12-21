@@ -14,6 +14,10 @@
 //   prompt       发给 AI 的文字
 //   cwd          工作目录，AI 可以读里面的文件
 //   sessionId    有值就接着原会话
+//   ephemeral    一次性调用，不保留可续聊的记录
+//   recent       声明 manageRecents 能力时，同一对话共享的主会话 ID 和后台 ID 列表
+//   threadName   新主会话的标题
+//   background   可续聊的后台任务，给主要对话保留侧栏位置
 //   images       图片绝对路径
 //   dirs         另外允许读（不能改）的文件夹
 //   image        true 表示这次要出图，生成的图片放进 files
