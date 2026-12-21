@@ -55,6 +55,8 @@ Open each assistant’s response below the summary. Both suggest a fixed route. 
 
 The host’s recommendation appears in blue. The yellow panel shows where the answers differ. Choose a proposal, or enter your own timing and click **Save decision**.
 
+To get a revised answer, click **Discuss again with my replies**. The host passes your choices and notes to the assistants. Notes can include uncertainty or your real goal. The assistants reconsider for one more round, and the host writes a new summary. The previous summary stays available for comparison.
+
 ![The host recommends three stops and presents the two timing options for a decision](docs/screenshots/decision.png)
 
 ## Workflows

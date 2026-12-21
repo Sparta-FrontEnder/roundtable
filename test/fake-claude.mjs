@@ -34,7 +34,7 @@ const base = { modelUsage: { m: { outputTokens: 5, contextWindow: 200000 } }, ty
 if (args.includes('--json-schema')) {
   const keys = JSON.parse(at('--json-schema')).required
   const reply = {
-    consensus: () => ({ summary: '差不多', consensus: ['同意'], supplements: [], disagreements: [{ topic: '选哪个', positions: [{ from: 'A', view: '甲' }, { from: 'B', view: '乙' }] }] }),
+    consensus: () => ({ summary: prompt.includes('LONGSUM') ? '第一段：A 的看法更稳妥。\n\n第二段：先试 "小" 范围。' : '差不多', consensus: ['同意'], supplements: [], disagreements: [{ topic: '选哪个', positions: [{ from: 'A', view: '甲' }, { from: 'B', view: '乙' }] }] }),
     settled: () => ({ note: 'A 和 B 接近了', settled: !prompt.includes('ARGUE'), focus: ['价格'] }),
     questions: () => ({ message: args.includes('--resume') ? '更新了' : '理解了', topic: `梳理:${prompt.match(/芒果|西瓜/g)?.at(-1) ?? ''}`, questions: ['预算多少？'] }),
     pass: () => {
@@ -42,7 +42,15 @@ if (args.includes('--json-schema')) {
       return /ALWAYSBAD/.test(prompt) || /做坏的/.test(result) ? { pass: false, comment: '不行', feedback: '补上内容' } : { pass: true, comment: '合格', feedback: '' }
     },
   }
-  out({ ...base, result: '', structured_output: { ...reply[Object.keys(reply).find(k => keys.includes(k))](), _prompt: prompt, _args: args } })
+  const data = { ...reply[Object.keys(reply).find(k => keys.includes(k))](), _prompt: prompt, _args: args }
+  // 和真的一样，固定格式的回答先作为 StructuredOutput 的参数一点一点发出来
+  ev({ type: 'content_block_start', content_block: { type: 'tool_use', name: 'StructuredOutput' } })
+  const json = JSON.stringify(data)
+  for (let i = 0; i < json.length; i += 7) {
+    ev({ type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json: json.slice(i, i + 7) } })
+    if (process.env.FAKE_SLOW && i < 140) await new Promise(r => setTimeout(r, prompt.includes('LONGSUM') ? 150 : 40))
+  }
+  out({ ...base, result: '', structured_output: data })
 } else if ((prompt.includes('NEEDASK') && !prompt.includes('用户的回答')) || (args.includes('--resume') && prompt.includes('再问我'))) out({ ...base, result: '<ask_user>{"questions":[{"question":"预算多少？","why":"决定买哪款","options":["500 元","1000 元"]},{"question":"几个人用？","why":"","options":[]}]}</ask_user>' })
 else out({ ...base, result: `${said}[压缩线 ${process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE}] claude收到[${args.join(' ')}] ${prompt}` })
 out({ type: 'system', subtype: 'task_summary' })

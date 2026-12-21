@@ -292,7 +292,16 @@ const strings = {
   "没有这个附件": "Attachment not found.",
   "这个文件夹范围太大，请选里面具体的文件夹": "Choose a more specific folder.",
   "里面没有文字": "No text found.",
-  "画布上还没有任务": "Add a task to the canvas first."
+  "画布上还没有任务": "Add a task to the canvas first.",
+  "带着我的回应再讨论一轮": "Discuss again with my replies",
+  "主持人会把你的选择和想法交给几位专家，他们重新想一轮，再出一份新的总结。不确定、想补充背景，也可以写在上面。": "The host shares your choices and notes with the assistants. They reconsider and you get a new summary. You can also note uncertainty or add context above.",
+  "你的回应": "Your reply",
+  "看了你的回应": "after your reply",
+  "等讨论总结完再说": "Wait for the summary first.",
+  "先在上面选一个，或者写下你的想法": "Choose an option or write a note above first.",
+  "已经讨论很多轮了，换一条新消息接着问吧": "This discussion has many rounds already. Start a new message to continue.",
+  "Roundtable 更新了，刷新一下网页就能用上新功能": "Roundtable was updated. Reload this page to use the new version.",
+  "刷新": "Reload"
 }
 
 export const english = (localStorage.getItem('roundtable.language') || navigator.language.split('-')[0]) === 'en'

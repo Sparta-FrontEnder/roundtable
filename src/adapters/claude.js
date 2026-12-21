@@ -134,7 +134,7 @@ export default {
     if (req.mcpServers?.some(isAccount)) prompt += SERVICE_RULES
 
     const talk = mustAsk(req)
-    let result = null, stdin = null, page, used = 0
+    let result = null, stdin = null, page, used = 0, draft
     const reply = (id, response) => stdin.write(`${JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: id, response } })}\n`)
     async function permission({ request_id: id, request: r }) {
       let yes = false
@@ -165,6 +165,9 @@ export default {
           const { type, content_block: block, delta } = ev.event
           const kind = { thinking: 'think', text: 'say' }[block?.type]
           if (type === 'content_block_start' && kind) req.onTrace?.(kind, '')
+          // 固定格式的回答装在 StructuredOutput 的参数里，也是一点一点来的
+          if (type === 'content_block_start') draft = block?.type === 'tool_use' && block.name === 'StructuredOutput' ? '' : undefined
+          if (delta?.type === 'input_json_delta' && draft !== undefined) req.onDraft?.(draft += delta.partial_json)
           if (delta?.type === 'thinking_delta') req.onTrace?.('think', delta.thinking, true)
           if (delta?.type === 'text_delta') req.onTrace?.('say', delta.text, true)
         }

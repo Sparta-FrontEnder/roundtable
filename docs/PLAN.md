@@ -66,10 +66,10 @@
 | 职责 | Claude Code | Codex |
 |---|---|---|
 | 找到程序 | PATH 里的 `claude` | PATH，其次 ChatGPT.app 内置的（这台 Mac 就是） |
-| 怎么调用 | `claude -p --output-format json` | `codex exec --json` |
+| 怎么调用 | `claude -p --output-format stream-json` | `codex app-server`（边写边出字；旧版没有时退回 `codex exec --json`） |
 | 权限 / 沙箱 | `--tools` 限定工具，`--allowedTools` 放行；改文件用 `acceptEdits`，不给 Bash | 沙箱 `read-only` 或 `workspace-write` |
 | MCP | 放行 `mcp__<名字>` | 单次运行设 `default_tools_approval_mode`，不改全局配置 |
-| 接原会话 | `claude --resume <id>` | `codex exec resume <id>` |
+| 接原会话 | `claude --resume <id>` | `thread/resume`（旧版用 `codex exec resume <id>`） |
 | 拿文字输出 | JSON 的 `result` | 最后一条 `agent_message`，或 `-o` 文件 |
 | 拿文件 | 还没做 | `~/.codex/generated_images/<会话 id>/` |
 | 能力声明 | 读图、MCP | 出图、读图、MCP |

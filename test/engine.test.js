@@ -11,7 +11,7 @@ Object.assign(process.env, {
   ROUNDTABLE_CODEX_BIN: join(import.meta.dirname, 'fake-codex.mjs'),
 })
 const store = await import('../src/store.js')
-const { act, cancel, isBusy, questionsIn, send } = await import('../src/engine.js')
+const { act, cancel, draftOf, isBusy, MERGE_SCHEMA, questionsIn, send } = await import('../src/engine.js')
 const { buildArgs: claudeArgs, onlyReads, default: claude } = await import('../src/adapters/claude.js')
 const { buildArgs: codexArgs, sessionInfo, default: codex } = await import('../src/adapters/codex.js')
 const { getFlow, normalize, problem, saveFlow, deleteFlow } = await import('../src/flows.js')
@@ -31,7 +31,7 @@ test('单问：第二次接着原会话', async () => {
   const a = await ask(c, { mode: 'single', provider: 'codex', text: '你好' })
   assert.equal(a.status, 'done')
   const b = await ask(c, { mode: 'single', provider: 'codex', text: '继续' })
-  assert.match(b.answers[0].text, /exec resume/)
+  assert.match(b.answers[0].text, /app-server resume/)
   assert.doesNotMatch(b.answers[0].text, /此前的对话/)
 })
 
@@ -73,7 +73,7 @@ test('会商：一家失败时说清楚，重试只补失败的', async () => {
 test('会商：讲清楚了就停，但不少于最少轮数；观点互相交换', async () => {
   const t = await ask(fresh(), council('题目', { min: 2, max: 5 }))
   assert.equal(t.rounds.length, 2)
-  assert.match(of(t, 'codex', 1).text, /exec resume[\s\S]*第 2 轮[\s\S]*claude收到[\s\S]*重点回应：\n- 价格/)
+  assert.match(of(t, 'codex', 1).text, /app-server resume[\s\S]*第 2 轮[\s\S]*claude收到[\s\S]*重点回应：\n- 价格/)
   assert.match(of(t, 'claude', 1).text, /codex收到/)
   assert.match(t.merge.result._prompt, /讨论了 2 轮/)
   // 总结要看到每位专家每一轮说的，不能只有最后一轮
@@ -101,7 +101,7 @@ test('过程：思考、动作都留下，正式回答不重复；知道窗口�
   const t = await ask(fresh(), council('题目'))
   assert.deepEqual(of(t, 'claude').trace.map(x => [x.kind, x.text]), [['think', '先想一想'], ['do', '搜索 豆浆']])
   assert.deepEqual(of(t, 'claude').usage, { used: 50110, window: 200000 })
-  assert.deepEqual(of(t, 'codex').trace.map(x => [x.kind, x.text]), [['say', '我先权衡一下'], ['do', '搜索 豆浆机']])
+  assert.deepEqual(of(t, 'codex').trace.map(x => [x.kind, x.text]), [['think', '先比较价格'], ['say', '我先权衡一下'], ['do', '搜索 豆浆机']])
   assert.match(of(t, 'codex').text, /进度说明/)
 })
 
@@ -138,7 +138,7 @@ test('会议：总结后可以同时单独追问几家，接各自的会话，�
   await assert.rejects(send(c, { mode: 'single', provider: 'claude', text: 'x' }), /还在跑/)
   await idle(c)
   const [a] = t.chats[label('claude')], [b] = t.chats[label('codex')]
-  assert.equal(a.status, 'done'); assert.match(a.text, /--resume[\s\S]*共识[\s\S]*为什么/); assert.match(b.text, /exec resume[\s\S]*多少钱/)
+  assert.equal(a.status, 'done'); assert.match(a.text, /--resume[\s\S]*共识[\s\S]*为什么/); assert.match(b.text, /app-server resume[\s\S]*多少钱/)
   assert.equal(t.status, 'done')
   await say('codex', '第二问'); await idle(c)
   assert.doesNotMatch(t.chats[label('codex')][1].text, /共识/)
@@ -163,7 +163,7 @@ test('流水线：出图、重画、确认后图片交给下一个任务', async
   assert.equal(t.status, 'waiting'); assert.equal(img.status, 'waiting'); assert.equal(design.status, 'pending')
   const [first] = img.files
   await act(c, t.id, { type: 'revise', step: 'image', feedback: '换成狗' }); await idle(c)
-  assert.match(img.text, /exec resume[\s\S]*换成狗/)
+  assert.match(img.text, /app-server resume[\s\S]*换成狗/)
   assert.equal(img.files.length, 1, '只拿这次新画的')
   assert.notEqual(img.files[0], first)
   assert.deepEqual(img.history[0].files, [first])
@@ -302,6 +302,11 @@ test('会改文件的任务不会同时跑', async () => {
 test('Codex 的 MCP：放行选中的，没配置的和能控制电脑的会拒绝', async () => {
   const t = await ask(fresh(), { mode: 'single', provider: 'codex', text: 'x', mcpServers: ['maxcut-ai'] })
   assert.match(t.answers[0].text, /mcp_servers\.maxcut-ai\.default_tools_approval_mode="approve"/)
+  assert.doesNotMatch(t.answers[0].text, /maxcut-ai\.enabled=false/)
+  // 没选的外接工具这次关掉；插件带来的（包括能控制电脑的）整个关掉，不能逐个关
+  const none = await ask(fresh(), { mode: 'single', provider: 'codex', text: 'x' })
+  assert.match(none.answers[0].text, /--disable plugins .*mcp_servers\.maxcut-ai\.enabled=false/)
+  assert.doesNotMatch(none.answers[0].text, /cua_repl/)
   for (const s of ['cua_repl', 'nope']) {
     const bad = await ask(fresh(), { mode: 'single', provider: 'codex', text: 'x', mcpServers: [s] })
     assert.match(bad.error, /没有配置/)
@@ -483,10 +488,10 @@ test('GPT 固定 Astra 6.3，首次和续聊默认 Medium，允许五档选择',
   await assert.rejects(send(fresh(), { mode: 'single', provider: 'claude', text: '测试', tune: { nobody: {} } }), /不能选/)
   const c = fresh()
   const first = await ask(c, { mode: 'single', provider: 'codex', text: '测试' })
-  assert.match(first.answers[0].text, /-m gpt-6\.3-astra -c model_reasoning_effort="medium"/)
+  assert.match(first.answers[0].text, /model_reasoning_effort="medium".* -m gpt-6\.3-astra effort=medium/)
   assert.match((await ask(fresh(), { mode: 'single', provider: 'claude', text: '测试' })).answers[0].text, /--model opus --effort medium/)
   const next = await ask(c, { mode: 'single', provider: 'codex', text: '继续', tune: { codex: { effort: 'max' } } })
-  assert.match(next.answers[0].text, /exec resume .*model_reasoning_effort="max"/)
+  assert.match(next.answers[0].text, /app-server resume .*model_reasoning_effort="max"/)
 })
 
 test('会议和流水线用各家自己选的模型和强度', async () => {
@@ -498,7 +503,7 @@ test('会议和流水线用各家自己选的模型和强度', async () => {
   const p = await ask(c, { mode: 'pipeline', pipeline: 'image-to-design', text: '画猫', tune: { codex: { effort: 'max' } } })
   assert.match(step(p, 'image').text, /model_reasoning_effort="max"/)
   await act(c, p.id, { type: 'revise', step: 'image', feedback: '画狗' }); await idle(c)
-  assert.match(step(p, 'image').text, /exec resume .*model_reasoning_effort="max"/)
+  assert.match(step(p, 'image').text, /app-server resume .*model_reasoning_effort="max"/)
 })
 
 test('画布上每个任务和监工可以自己选模型和强度，没选的跟着会议室', async () => {
@@ -587,4 +592,66 @@ test('中途提问：流水线里后面的任务也知道答案', async () => {
   assert.equal(b.status, 'pending')
   await act(c, t.id, { type: 'answer', ask: q.id, answers: ['500 元'] }); await idle(c)
   assert.equal(t.status, 'done'); assert.match(b.text, /答：500 元/)
+})
+
+test('GPT 边写边出字；旧版 Codex 没有 app-server 时退回 exec', async () => {
+  const calls = [], drafts = []
+  const res = await codex.run({ prompt: '你好', onTrace: (kind, text, more) => calls.push([kind, text, more]) })
+  assert.match(res.text, /^codex收到\[app-server start/)
+  const says = calls.filter(([k, , more]) => k === 'say' && more)
+  assert.ok(says.length > 5, '回答应该分很多次来')
+  assert.equal(says.map(c => c[1]).join(''), '我先权衡一下' + res.text)
+  assert.ok(calls.some(([k, , more]) => k === 'think' && more))
+  // 固定格式：JSON 不进过程，交给 onDraft
+  const sch = await codex.run({ prompt: 'x', schema: { type: 'object' }, onTrace: (k, t) => calls.push(['schema-' + k, t]), onDraft: d => drafts.push(d) })
+  assert.match(sch.text, / schema /); assert.ok(drafts.length > 3); assert.equal(drafts.at(-1), sch.text)
+  assert.ok(!calls.some(([k]) => k === 'schema-say'))
+  // 后台里没人能点同意，要回绝，不能卡住
+  assert.equal((await codex.run({ prompt: 'ELICIT' })).text, 'elicit:decline')
+  process.env.FAKE_NO_SERVER = '1'
+  try {
+    const old = await codex.run({ prompt: '你好', onTrace: (kind, text) => calls.push(['old-' + kind, text]) })
+    assert.match(old.text, /^codex收到\[exec /); assert.ok(calls.some(c => c[0] === 'old-say'))
+  } finally { delete process.env.FAKE_NO_SERVER }
+})
+
+test('总结和梳理边写边显示：从没写完的 JSON 里取出已经写好的文字', async () => {
+  assert.equal(draftOf('{"summary": "第一段\\n\\n第二', 'summary'), '第一段\n\n第二')
+  assert.equal(draftOf('{"summary":"引号\\"和\\u4e2d\\u4e', 'summary'), '引号"和中')
+  assert.equal(draftOf('{"summary":"写完了", "consensus": ["x', 'summary'), '写完了')
+  assert.equal(draftOf('{"summary":"半个转义\\', 'summary'), '半个转义')
+  assert.equal(draftOf('{"consensus": [', 'summary'), '')
+  const drafts = []
+  const res = await claude.run({ prompt: 'LONGSUM', schema: MERGE_SCHEMA, onDraft: d => drafts.push(draftOf(d, 'summary')) })
+  assert.equal(drafts.at(-1), res.data.summary); assert.ok(drafts.filter(Boolean).length > 3)
+  // 开会时主持人写总结的过程会记在 merge.draft 上，写完清掉
+  process.env.FAKE_SLOW = '1'
+  const c = fresh(), seen = new Set()
+  try {
+    const t = await send(c, council('LONGSUM'))
+    while (isBusy(c.id)) { if (t.merge.draft) seen.add(t.merge.draft); await new Promise(r => setTimeout(r, 5)) }
+    await idle(c)
+    assert.ok(seen.size > 1, '应该看到写到一半的总结'); assert.equal(t.merge.draft, undefined)
+    assert.match(t.merge.result.summary, /第一段[\s\S]*"小"/)
+  } finally { delete process.env.FAKE_SLOW }
+})
+
+test('回应分歧后再讨论一轮：专家看到用户的话，主持人按它重新总结，旧总结留着', async () => {
+  const c = fresh(), t = await ask(c, council('题目'))
+  assert.equal(t.status, 'done'); assert.equal(t.merge.result.disagreements.length, 1)
+  await assert.rejects(act(c, t.id, { type: 'rethink' }), /先在上面选一个/)
+  await act(c, t.id, { type: 'chat', member: t.members[0].label, text: '追问一句' }); await idle(c)
+  // 没点「就这么定」、只写在框里的也算
+  await act(c, t.id, { type: 'rethink', drafts: { 0: '其实我是想给社媒找新方向' } }); await idle(c)
+  assert.equal(t.status, 'done'); assert.equal(t.rounds.length, 2); assert.ok(t.rounds[1].rethink)
+  assert.equal(t.rounds[0].check.result, undefined, '已经有下一轮了，不用再判断要不要继续')
+  for (const p of ['claude', 'codex']) assert.match(of(t, p, 1).text, /<上一版总结>[\s\S]*差不多[\s\S]*选哪个[\s\S]*其实我是想给社媒找新方向/)
+  assert.match(t.merge.result._prompt, /用户看了讨论总结之后的回应[\s\S]*其实我是想给社媒找新方向/)
+  assert.match(t.merge.result._prompt, /新的总结必须按它来写/)
+  assert.deepEqual(t.feedback.map(f => [f.summary, f.items[0].choice]), [['差不多', '其实我是想给社媒找新方向']])
+  assert.deepEqual(t.decisions, {})
+  assert.equal(t.chats[t.members[0].label][0].round, 1)
+  // 之后接着问，也知道用户的回应
+  const next = await ask(c, { mode: 'single', provider: 'claude', text: '然后呢' })
+  assert.match(next.answers[0].text, /其实我是想给社媒找新方向/)
 })

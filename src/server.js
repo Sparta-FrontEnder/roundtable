@@ -80,6 +80,8 @@ async function handle(req, res) {
     const [providers, flows, old] = await Promise.all([detect(), listFlows(), stale()])
     return json(res, { providers, flows, stale: old })
   }
+  // 网页用它判断后台有没有重启过：重启了就提示刷新，换上新版网页
+  if (route === 'GET /api/version') return json(res, { startedAt })
   if (route === 'POST /api/detect') return json(res, { providers: await detect({ fresh: true }) })
   if (route === 'POST /api/uploads') return json(res, await fromUpload(searchParams.get('name') ?? '', req))
   if (route === 'POST /api/paths') return json(res, await fromPath((await body(req)).path))

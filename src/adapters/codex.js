@@ -48,13 +48,19 @@ export async function sessionInfo(id) {
 
 // Codex 自带的这几个能控制整台电脑或执行任意代码，不提供给任务用
 const INTERNAL_MCP = new Set(['codex_app', 'computer-use', 'cua_repl', 'node_repl'])
-let mcpCache, lastWindow
-async function listMcp(path) {
+let mcpCache, mcpNames, lastWindow
+const mcpList = async (path, args = []) => {
   let out = ''
-  await runProcess({ bin: path, args: ['mcp', 'list', '--json'], timeoutMs: 15_000, onLine: l => { out += l } })
+  await runProcess({ bin: path, args: [...args, 'mcp', 'list', '--json'], timeoutMs: 15_000, onLine: l => { out += l } })
   const list = parseJson(out)
-  return (Array.isArray(list) ? list : [])
-    .filter(s => s.enabled && /^[\w-]+$/.test(s.name) && !INTERNAL_MCP.has(s.name)).map(s => ({ id: s.name, name: s.name, note: sourceOf(s.transport?.url ?? s.transport?.command ?? '') }))
+  return Array.isArray(list) ? list.filter(s => /^[\w-]+$/.test(s.name)) : []
+}
+async function listMcp(path) {
+  // 不算插件带来的，剩下的都写在用户的 config.toml 里，运行时可以逐个关掉
+  const [list, own] = await Promise.all([mcpList(path), mcpList(path, ['--disable', 'plugins'])])
+  mcpNames = own.filter(s => s.enabled).map(s => s.name)
+  return list
+    .filter(s => s.enabled && !INTERNAL_MCP.has(s.name)).map(s => ({ id: s.name, name: s.name, note: sourceOf(s.transport?.url ?? s.transport?.command ?? '') }))
 }
 
 // ChatGPT 账号里连的应用（云端硬盘、Gmail 等）。只有 app-server 能列出来。
@@ -89,30 +95,163 @@ async function listImages(id) {
   } catch { return [] }
 }
 
+// 只对这一次运行放行，不改用户的 config.toml。没放行的 MCP 调用会被拒绝
+// 账号里的应用默认全开，所以先全关，再开选中的。writes：改动要先问，而后台里问不了，等于只能查看
+export function configArgs(req, window) {
+  const c = ['model_provider="openai"', `sandbox_mode="${req.access === 'write' ? 'workspace-write' : 'read-only'}"`, 'approval_policy="never"', 'apps._default.enabled=false']
+  for (const s of req.mcpServers ?? []) {
+    if (s.startsWith(APP)) c.push(`apps.${s.slice(APP.length)}.enabled=true`, `apps.${s.slice(APP.length)}.default_tools_approval_mode="writes"`)
+    else c.push(`mcp_servers.${s}.default_tools_approval_mode="approve"`)
+  }
+  if (window) c.push(`model_auto_compact_token_limit=${Math.round(window * COMPACT_AT)}`)
+  if (req.params?.model && req.params.model !== model) throw new Error('Roundtable 的 GPT 固定使用 GPT-6.3-Astra')
+  const effort = req.effort ?? reasoning.defaultEffort
+  if (typeof effort !== 'string' || !Object.hasOwn(reasoning.efforts, effort)) throw new Error('不支持的思考强度')
+  c.push(`model_reasoning_effort=${JSON.stringify(effort)}`)
+  return c
+}
+
 export function buildArgs(req, schemaPath, window) {
   const args = ['exec']
   if (req.sessionId) args.push('resume')
   if (!req.mcpServers?.length) args.push('--ignore-user-config')
-  args.push('-c', 'model_provider="openai"', '--json', '--skip-git-repo-check',
-    // resume 没有 -s 参数，所以统一用 -c
-    '-c', `sandbox_mode="${req.access === 'write' ? 'workspace-write' : 'read-only'}"`, '-c', 'approval_policy="never"')
-  // 只对这一次运行放行，不改用户的 config.toml。没放行的 MCP 调用会被拒绝
-  // 账号里的应用默认全开，所以先全关，再开选中的。writes：改动要先问，而 exec 里问不了，等于只能查看
-  args.push('-c', 'apps._default.enabled=false')
-  for (const s of req.mcpServers ?? []) {
-    if (s.startsWith(APP)) args.push('-c', `apps.${s.slice(APP.length)}.enabled=true`, '-c', `apps.${s.slice(APP.length)}.default_tools_approval_mode="writes"`)
-    else args.push('-c', `mcp_servers.${s}.default_tools_approval_mode="approve"`)
-  }
-  if (window) args.push('-c', `model_auto_compact_token_limit=${Math.round(window * COMPACT_AT)}`)
-  if (req.params?.model && req.params.model !== model) throw new Error('Roundtable 的 GPT 固定使用 GPT-6.3-Astra')
-  const effort = req.effort ?? reasoning.defaultEffort
-  if (typeof effort !== 'string' || !Object.hasOwn(reasoning.efforts, effort)) throw new Error('不支持的思考强度')
-  args.push('-m', model, '-c', `model_reasoning_effort=${JSON.stringify(effort)}`)
+  // resume 没有 -s 参数，所以统一用 -c
+  args.push('--json', '--skip-git-repo-check', ...configArgs(req, window).flatMap(c => ['-c', c]), '-m', model)
   if (schemaPath) args.push('--output-schema', schemaPath)
   for (const img of req.images ?? []) args.push(`--image=${img}`)
   if (req.sessionId) args.push(req.sessionId)
   args.push('-') // 提示词走标准输入
   return args
+}
+
+// 做了什么，给人看的一句话
+const didOf = item => ({
+  webSearch: item.query && `搜索 ${item.query}`, commandExecution: `运行 ${item.command}`,
+  fileChange: `改文件 ${(item.changes ?? []).map(c => c.path).join('、')}`, imageGeneration: '画图',
+  mcpToolCall: `使用 ${item.server === 'codex_apps' ? String(item.tool).replace('.', ' · ') : `${item.server} · ${item.tool}`}`,
+})[item.type]
+const doingOf = item => ({ imageGeneration: '正在画图', webSearch: '正在搜索', commandExecution: '正在处理文件', fileChange: '正在改文件', mcpToolCall: `正在用 ${item.server} · ${item.tool}` })[item.type]
+// 后台里没人能点同意，这些请求一律拒绝
+const refuse = {
+  'mcpServer/elicitation/request': { action: 'decline' },
+  'item/commandExecution/requestApproval': { decision: 'decline' },
+  'item/fileChange/requestApproval': { decision: 'decline' },
+}
+
+// 用 app-server 跑一轮：回答和思考一个字一个字地来。codex exec 要等全部写完才给
+// mcp：用户 config.toml 里的外接工具。这次没选的关掉，插件也关掉（包括能控制电脑的那几个），
+// 和 exec 的 --ignore-user-config 效果一样。插件带来的外接工具被选中时，插件就不能关
+async function serve(path, req, prompt, window, mcp) {
+  const line = o => `${JSON.stringify(o)}\n`
+  const out = { sessionId: req.sessionId, text: '', error: '', completed: false, blocked: false, started: false, saved: [] }
+  const streamed = new Set(), sandbox = req.access === 'write' ? 'workspace-write' : 'read-only'
+  let stdin, draft = ''
+  const send = o => stdin.writable && stdin.write(line(o))
+  const finish = () => stdin.end() // 关掉输入它就退出
+  const fail = m => { out.error ||= m?.message || 'Codex 运行失败'; finish() }
+  const thread = { model, cwd: req.cwd, sandbox, approvalPolicy: 'never' }
+  const input = [{ type: 'text', text: prompt, text_elements: [] }, ...(req.images ?? []).map(p => ({ type: 'localImage', path: p }))]
+  const off = mcp.filter(name => !req.mcpServers?.includes(name)).map(name => `mcp_servers.${name}.enabled=false`)
+  const plugins = (req.mcpServers ?? []).some(name => !name.startsWith(APP) && !mcp.includes(name)) ? [] : ['--disable', 'plugins']
+  out.proc = await runProcess({
+    bin: path, env: accountEnv, cwd: req.cwd, signal: req.signal, timeoutMs: req.timeoutMs,
+    args: ['app-server', ...plugins, ...[...configArgs(req, window), ...off].flatMap(c => ['-c', c])],
+    input: line({ id: 1, method: 'initialize', params: { clientInfo: { name: 'roundtable', title: 'Roundtable', version: '0.1.0' }, capabilities: { experimentalApi: true } } }),
+    onStart: s => { stdin = s },
+    onLine: l => {
+      const m = parseJson(l)
+      if (!m) return
+      if (m.method && m.id !== undefined) return send(refuse[m.method] ? { id: m.id, result: refuse[m.method] } : { id: m.id, error: { code: -32601, message: '后台运行，没法回应这个请求' } })
+      if (m.id === 1) {
+        if (m.error) return fail(m.error)
+        send({ method: 'initialized' })
+        return send(req.sessionId ? { id: 2, method: 'thread/resume', params: { threadId: req.sessionId, excludeTurns: true, ...thread } } : { id: 2, method: 'thread/start', params: thread })
+      }
+      if (m.id === 2) {
+        if (m.error || !m.result?.thread?.id) return fail(m.error)
+        out.sessionId = m.result.thread.id
+        out.started = true
+        return send({ id: 3, method: 'turn/start', params: { threadId: out.sessionId, input, model, effort: req.effort ?? reasoning.defaultEffort, summary: 'auto', ...(req.schema && { outputSchema: req.schema }) } })
+      }
+      if (m.id === 3 && m.error) return fail(m.error)
+      const p = m.params ?? {}, item = p.item ?? {}
+      switch (m.method) {
+        case 'item/started':
+          if (item.type === 'agentMessage') { draft = ''; if (!req.schema) req.onTrace?.('say', '') }
+          else if (item.type === 'reasoning') req.onTrace?.('think', '')
+          else if (doingOf(item)) req.onProgress?.(doingOf(item))
+          break
+        case 'item/agentMessage/delta':
+          streamed.add(p.itemId)
+          // 要求固定格式时出来的是 JSON，不放进过程里，交给 onDraft 挑出能看的部分
+          if (req.schema) req.onDraft?.(draft += p.delta)
+          else req.onTrace?.('say', p.delta, true)
+          break
+        case 'item/reasoning/summaryTextDelta':
+          streamed.add(p.itemId)
+          req.onTrace?.('think', p.delta, true)
+          break
+        case 'item/reasoning/summaryPartAdded':
+          if (streamed.has(p.itemId)) req.onTrace?.('think', '\n\n', true)
+          break
+        case 'item/completed':
+          if (item.type === 'agentMessage') {
+            out.text = item.text ?? ''
+            if (!streamed.has(item.id) && !req.schema) req.onTrace?.('say', out.text)
+          }
+          if (item.type === 'reasoning' && !streamed.has(item.id) && item.summary?.length) req.onTrace?.('think', item.summary.join('\n\n'))
+          if (item.type === 'mcpToolCall' && /requires approval/.test(item.error?.message ?? '')) out.blocked = true
+          if (item.type === 'imageGeneration' && item.savedPath) out.saved.push(item.savedPath)
+          if (didOf(item)) req.onTrace?.('do', didOf(item).slice(0, 300))
+          break
+        case 'turn/completed':
+          out.completed = p.turn?.status === 'completed'
+          if (!out.completed) out.error ||= p.turn?.error?.message || (p.turn?.status === 'interrupted' ? '运行被中断' : 'Codex 运行失败')
+          finish()
+          break
+        case 'error':
+          if (!p.willRetry) out.error ||= p.error?.message
+          break
+      }
+    },
+  })
+  return out
+}
+
+// 老办法：codex exec，要等它全部写完才有输出
+async function exec(path, req, prompt, window) {
+  const out = { sessionId: req.sessionId, text: '', error: '', completed: false, blocked: false, started: true, saved: [] }
+  let tmp, schemaPath
+  if (req.schema) {
+    tmp = await mkdtemp(join(tmpdir(), 'roundtable-'))
+    schemaPath = join(tmp, 'schema.json')
+    await writeFile(schemaPath, JSON.stringify(req.schema))
+  }
+  try {
+    out.proc = await runProcess({
+      bin: path, env: accountEnv, args: buildArgs(req, schemaPath, window), cwd: req.cwd, input: prompt, signal: req.signal, timeoutMs: req.timeoutMs,
+      onLine: line => {
+        const ev = parseJson(line)
+        if (!ev) return
+        if (ev.type === 'thread.started') out.sessionId = ev.thread_id
+        if (ev.type === 'turn.completed') out.completed = true
+        if (ev.type === 'turn.failed') out.error = ev.error?.message || 'Codex 运行失败'
+        if (ev.type === 'error') out.error ||= ev.message
+        // exec 的类型名是下划线写法，换成 app-server 的写法，共用同一套说明
+        const item = ev.item && { ...ev.item, type: ev.item.type.replace(/_(\w)/g, (_, c) => c.toUpperCase()) }
+        if (ev.type === 'item.completed' && item) {
+          if (item.type === 'mcpToolCall' && /requires approval/.test(item.error?.message ?? '')) out.blocked = true
+          if (item.type === 'agentMessage') { out.text = item.text; if (!req.schema) req.onTrace?.('say', item.text) }
+          if (item.type === 'reasoning' && item.text) req.onTrace?.('think', item.text)
+          if (didOf(item)) req.onTrace?.('do', didOf(item).slice(0, 300))
+        }
+        if (ev.type === 'item.started' && item) req.onProgress?.(doingOf(item) ?? '正在处理')
+      },
+    })
+  } finally {
+    if (tmp) await rm(tmp, { recursive: true, force: true })
+  }
+  return out
 }
 
 export default {
@@ -151,43 +290,15 @@ export default {
       : req.prompt + (req.narrate ? '\n\n（给出正式回答之前，先在 commentary 里分 2 到 4 次发进度说明，每次一两句话，告诉用户你正在权衡什么、倾向怎么变化。正式回答要完整独立，不要提到这些进度说明。）' : '')
     const past = req.sessionId && await sessionInfo(req.sessionId)
     const before = new Set(await listImages(req.sessionId))
-    let tmp, schemaPath
-    if (req.schema) {
-      tmp = await mkdtemp(join(tmpdir(), 'roundtable-'))
-      schemaPath = join(tmp, 'schema.json')
-      await writeFile(schemaPath, JSON.stringify(req.schema))
-    }
-    let sessionId = req.sessionId, text = '', error = '', completed = false, blocked = false
-    try {
-      const proc = await runProcess({
-        bin: path, env: accountEnv, args: buildArgs(req, schemaPath, past?.window ?? lastWindow), cwd: req.cwd, input: prompt, signal: req.signal, timeoutMs: req.timeoutMs,
-        onLine: line => {
-          const ev = parseJson(line)
-          if (!ev) return
-          if (ev.type === 'thread.started') sessionId = ev.thread_id
-          if (ev.type === 'turn.completed') completed = true
-          if (ev.type === 'turn.failed') error = ev.error?.message || 'Codex 运行失败'
-          if (ev.type === 'error') error ||= ev.message
-          if (ev.type === 'item.completed' && ev.item) {
-            const { type, text: words } = ev.item
-            if (type === 'mcp_tool_call' && /requires approval/.test(ev.item.error?.message ?? '')) blocked = true
-            if (type === 'agent_message') { text = words; req.onTrace?.('say', words) }
-            if (type === 'reasoning' && words) req.onTrace?.('think', words)
-            const did = { web_search: ev.item.query && `搜索 ${ev.item.query}`, command_execution: `运行 ${ev.item.command}`, file_change: `改文件 ${(ev.item.changes ?? []).map(c => c.path).join('、')}`, mcp_tool_call: `使用 ${ev.item.server === 'codex_apps' ? String(ev.item.tool).replace('.', ' · ') : `${ev.item.server} · ${ev.item.tool}`}`, image_generation: '画图' }[type]
-            if (did) req.onTrace?.('do', did.slice(0, 300))
-          }
-          if (ev.type === 'item.started') {
-            const kind = ev.item?.tool ?? ev.item?.type
-            req.onProgress?.({ image_generation: '正在画图', web_search: '正在搜索', command_execution: '正在处理文件', file_change: '正在改文件', mcp_tool_call: `正在用 ${ev.item?.server} · ${ev.item?.tool}` }[ev.item?.type === 'mcp_tool_call' ? 'mcp_tool_call' : kind] ?? '正在处理')
-          }
-        },
-      })
-      if (proc.aborted || proc.timedOut || proc.code !== 0 || !completed) throw failure(proc, error)
-    } finally {
-      if (tmp) await rm(tmp, { recursive: true, force: true })
-    }
+    const window = past?.window ?? lastWindow
+    if (!mcpNames) await listMcp(path).catch(() => {})
+    let res = await serve(path, req, prompt, window, mcpNames ?? [])
+    // 旧版 Codex 没有 app-server 这套接口：还没开始就失败的，换 exec 再跑一次
+    if (!res.started && !res.proc.aborted && !res.proc.timedOut) res = await exec(path, req, prompt, window)
+    const { proc, sessionId, text, error, completed, blocked } = res
+    if (proc.aborted || proc.timedOut || !completed) throw failure(proc, error)
     // 输出里没有图片路径：比较运行前后的文件夹，多出来的就是这次画的
-    const files = (await listImages(sessionId)).filter(f => !before.has(f))
+    const files = [...new Set([...res.saved, ...(await listImages(sessionId)).filter(f => !before.has(f))])]
     const now = await sessionInfo(sessionId)
     if (now?.window) lastWindow = now.window
     if (now && now.compacted > (past?.compacted ?? 0)) req.onTrace?.('note', '对话快满了，已自动压缩，接着做')
