@@ -1,4 +1,5 @@
-import { dirname, resolve } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
 import { COMPACT_AT, failure, findBinary, parseJson, runProcess, sourceOf } from '../proc.js'
 
 // 用官方的简称，永远是那一档的最新版
@@ -7,7 +8,8 @@ const reasoning = {
   efforts: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max' }, defaultEffort: 'medium',
 }
 
-const bin = () => findBinary('claude', { env: 'ROUNDTABLE_CLAUDE_BIN' })
+// 官方安装的新版在 ~/.local/bin，先用它；PATH 里可能还有旧的 npm 版，认不得新型号（Opus 5.6 要 2.1.354 以上）
+const bin = () => findBinary('claude', { env: 'ROUNDTABLE_CLAUDE_BIN', preferred: [join(homedir(), '.local/bin/claude')] })
 const READ_TOOLS = ['Read', 'Grep', 'Glob', 'WebSearch']
 // 没有给 Bash：它不受文件夹限制。Edit / Write 出了工作目录会先问用户
 const WRITE_TOOLS = ['Edit', 'Write']

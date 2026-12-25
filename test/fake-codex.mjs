@@ -77,7 +77,7 @@ if (process.argv[2] === 'app-server') {
       say({ method: 'item/completed', params: { item: { ...it, text, summary: [text] } } })
     }
     await stream('reasoning', '先比较价格', 'item/reasoning/summaryTextDelta')
-    await stream('agentMessage', '我先权衡一下', 'item/agentMessage/delta')
+    await stream('agentMessage', prompt.includes('LONGSAY') ? '长'.repeat(20_000) : '我先权衡一下', 'item/agentMessage/delta')
     say({ method: 'item/started', params: { item: item('webSearch', { query: '豆浆机' }) } })
     if (process.env.FAKE_SLOW) await wait(1500)
     say({ method: 'item/completed', params: { item: item('webSearch', { query: '豆浆机' }) } })

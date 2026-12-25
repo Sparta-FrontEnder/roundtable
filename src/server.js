@@ -6,6 +6,7 @@ import { extname, isAbsolute, join } from 'node:path'
 import { adapters } from './adapters/index.js'
 import { act, cancel, forgetGrants, isBusy, send, setFolder } from './engine.js'
 import { fromPath, fromUpload, imagePath } from './files.js'
+import * as devices from './devices.js'
 import { openWorkspace, workspaceFlow, chooseWorkspaceFolder } from './workspaces.js'
 import { createFlow, deleteFlow, listFlows, saveFlow } from './flows.js'
 import { pickFolder, showFolder } from './folder.js'
@@ -14,9 +15,11 @@ import * as store from './store.js'
 import { BadRequest } from './store.js'
 
 const PORT = Number(process.env.PORT) || 4317
+// 给同一个 Wi-Fi 下其他设备用的端口，默认关着
+const SHARE_PORT = Number(process.env.ROUNDTABLE_SHARE_PORT) || PORT + 1
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.webp': 'image/webp', '.woff2': 'font/woff2', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif' }
 // 网页文件：public/ 里的 js、css、图和字体都可以，名字里不能有斜杠
-const page = path => path === '/' ? 'index.html' : path.match(/^\/([\w-]+\.(?:js|css|webp|woff2))$/)?.[1]
+const page = path => path === '/' ? 'index.html' : path.match(/^\/([\w-]+\.(?:js|css|webp|woff2|html))$/)?.[1]
 
 const json = (res, data, code = 200) => {
   res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
@@ -62,24 +65,68 @@ async function checkDir(input) {
 }
 
 // 这个服务能启动 AI 命令行，所以只接受本机页面的请求，挡住其他网站
-function allowed(req) {
-  const hosts = [`127.0.0.1:${PORT}`, `localhost:${PORT}`]
-  if (!hosts.includes(req.headers.host)) return false
+// remote：从 Wi-Fi 进来的，地址要是这台电脑自己的内网地址或 .local 名字
+function allowed(req, remote) {
+  const hosts = remote ? [...devices.addresses(), devices.localName()].filter(Boolean).map(h => `${h}:${SHARE_PORT}`)
+    : [`127.0.0.1:${PORT}`, `localhost:${PORT}`]
+  if (remote && !devices.isPrivate(req.socket.remoteAddress)) return false
+  if (!hosts.some(h => h.toLowerCase() === req.headers.host?.toLowerCase())) return false
   const { origin } = req.headers
-  if (origin && !hosts.some(h => origin === `http://${h}`)) return false
+  if (origin && !hosts.some(h => origin.toLowerCase() === `http://${h}`.toLowerCase())) return false
   // 这两种类型，别的网站都不能直接发过来
   return req.method === 'GET' || /^application\/(json|octet-stream)\b/.test(req.headers['content-type'] ?? '')
 }
 
-async function handle(req, res) {
-  if (!allowed(req)) return json(res, { error: '拒绝访问' }, 403)
+const cookieOf = req => (req.headers.cookie ?? '').match(/(?:^|;\s*)rt_device=([\w-]+)/)?.[1]
+const HOST_ONLY = '这个只能在运行 Roundtable 的那台电脑上用'
+// 其他设备开着的实时连接，取消授权时马上断开
+const watching = new Map()
+
+async function handle(req, res, remote = false) {
+  if (!allowed(req, remote)) return json(res, { error: '拒绝访问' }, 403)
   const { pathname, searchParams } = new URL(req.url, 'http://localhost')
   const route = `${req.method} ${pathname}`
+
+  // 其他设备：没授权的只能看到授权页，发请求、等结果
+  const device = remote && devices.deviceOf(cookieOf(req))
+  if (remote) {
+    if (!device) {
+      if (route === 'GET /' || route === 'GET /index.html') return file(res, join(store.ROOT, 'public', 'pair.html'))
+      if (req.method === 'GET' && page(pathname)) return file(res, join(store.ROOT, 'public', page(pathname)))
+      if (route === 'POST /api/pair') return json(res, devices.request((await body(req)).name))
+      const wait = req.method === 'GET' && pathname.match(/^\/api\/pair\/([\w-]+)$/)
+      if (wait) {
+        const r = devices.poll(wait[1], searchParams.get('secret'))
+        if (r.token) res.setHeader('set-cookie', `rt_device=${r.token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${400 * 86400}`)
+        return json(res, { status: r.status })
+      }
+      return json(res, { error: '这台设备还没有授权', pair: true }, 401)
+    }
+    // 会在这台电脑上弹窗、开访达、读本机文件、管设备的，只给本机用
+    if (/^POST \/api\/(folder|paths|devices)|^POST \/api\/conversations\/[\w-]+\/(folder|cwd)$|^GET \/api\/devices/.test(route)) return json(res, { error: HOST_ONLY }, 403)
+  }
 
   if (req.method === 'GET' && page(pathname)) return file(res, join(store.ROOT, 'public', page(pathname)))
   if (route === 'GET /api/setup') {
     const [providers, flows, old] = await Promise.all([detect(), listFlows(), stale()])
-    return json(res, { providers, flows, flowWorkspaces: true, stale: old })
+    return json(res, { providers, flows, flowWorkspaces: true, stale: old, remote, sharing: !remote && devices.info(SHARE_PORT).sharing })
+  }
+  if (route === 'GET /api/devices') return json(res, devices.info(SHARE_PORT))
+  if (route === 'POST /api/devices/sharing') {
+    const { on } = await body(req)
+    await share(on === true)
+    return json(res, devices.info(SHARE_PORT))
+  }
+  if (route === 'POST /api/devices/decide') {
+    const { id, allow } = await body(req)
+    await devices.decide(String(id), allow === true)
+    return json(res, devices.info(SHARE_PORT))
+  }
+  const dv = req.method === 'POST' && pathname.match(/^\/api\/devices\/([\w-]+)\/revoke$/)
+  if (dv) {
+    await devices.revoke(dv[1])
+    for (const r of watching.get(dv[1]) ?? []) r.destroy()
+    return json(res, devices.info(SHARE_PORT))
   }
   // 网页用它判断后台有没有重启过：重启了就提示刷新，换上新版网页
   if (route === 'GET /api/version') return json(res, { startedAt })
@@ -123,7 +170,8 @@ async function handle(req, res) {
     push(conv)
     const off = store.subscribe(conv.id, push)
     const beat = setInterval(() => res.write(':\n\n'), 25_000)
-    req.on('close', () => { off(); clearInterval(beat) })
+    if (device) watching.set(device.id, (watching.get(device.id) ?? new Set()).add(res))
+    req.on('close', () => { off(); clearInterval(beat); watching.get(device?.id)?.delete(res) })
     return
   }
   if (req.method === 'POST' && sub === 'messages') {
@@ -153,16 +201,34 @@ async function handle(req, res) {
 
 await store.load()
 
-const server = createServer((req, res) => handle(req, res).catch(err => {
+const serve = remote => (req, res) => handle(req, res, remote).catch(err => {
   if (!(err instanceof BadRequest)) console.error(err)
   if (res.headersSent) res.destroy()
   else json(res, { error: err instanceof BadRequest ? err.message : '程序出错了，详情见终端' }, err instanceof BadRequest ? 400 : 500)
-}))
+})
+const server = createServer(serve(false))
+
+// 开放给其他设备：另开一个端口接 Wi-Fi 上的请求，关掉时连正在看的网页一起断开
+let lan
+async function share(on) {
+  if (on && !lan) {
+    const next = createServer(serve(true))
+    await new Promise((resolve, reject) => {
+      next.once('error', err => reject(new BadRequest(err.code === 'EADDRINUSE' ? `端口 ${SHARE_PORT} 被占用，没法开放给其他设备` : err.message)))
+      next.listen(SHARE_PORT, '0.0.0.0', resolve)
+    })
+    lan = next
+    console.log(`已开放给同一个 Wi-Fi 下授权过的设备：${devices.info(SHARE_PORT).links.join('  ')}`)
+  }
+  if (!on && lan) { lan.close(); lan.closeAllConnections(); lan = undefined }
+  await devices.setSharing(on)
+}
 server.on('error', err => {
   console.error(err.code === 'EADDRINUSE' ? `端口 ${PORT} 被占用，换一个：PORT=4318 npm start` : err.message)
   process.exit(1)
 })
 server.listen(PORT, '127.0.0.1', () => console.log(`Roundtable 已启动：http://localhost:${PORT}`))
+if (await devices.load()) await share(true).catch(err => console.error(err.message))
 
 let stopping = false
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, async () => {

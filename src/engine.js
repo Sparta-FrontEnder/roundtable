@@ -153,13 +153,15 @@ export function draftOf(json, key) {
 
 // 过程：思考、说的话、做的动作。一个字一个字来的，所以少通知几次
 const MAX_TRACE = 200
+// 说的话在写完前就显示在这里，要能完整看、完整复制，所以放得比思考宽
+const traceRoom = kind => kind === 'say' ? 100_000 : 8000
 function trace(conv, slot, kind, text, more) {
   const last = slot.trace.at(-1)
-  if (more && last?.kind === kind) last.text = clip(last.text + text, 8000)
+  if (more && last?.kind === kind) last.text = clip(last.text + text, traceRoom(kind))
   else {
     // 没写出内容的空条目不留
     if (last && !last.text.trim()) slot.trace.pop()
-    slot.trace.push({ kind, text: clip(text, 8000) })
+    slot.trace.push({ kind, text: clip(text, traceRoom(kind)) })
     if (slot.trace.length > MAX_TRACE) slot.trace.shift()
   }
   changed(conv, 250)

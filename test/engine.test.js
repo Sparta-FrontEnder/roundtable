@@ -9,11 +9,13 @@ Object.assign(process.env, {
   ROUNDTABLE_DATA: join(tmp, 'data'), CODEX_HOME: join(tmp, 'codex'), ROUNDTABLE_PROJECTS: join(tmp, 'projects'),
   ROUNDTABLE_CLAUDE_BIN: join(import.meta.dirname, 'fake-claude.mjs'),
   ROUNDTABLE_CODEX_BIN: join(import.meta.dirname, 'fake-codex.mjs'),
+  ROUNDTABLE_AGY_BIN: join(import.meta.dirname, 'fake-agy.mjs'),
 })
 const store = await import('../src/store.js')
 const { act, cancel, draftOf, isBusy, memberName, MERGE_SCHEMA, questionsIn, send, setFolder } = await import('../src/engine.js')
 const { buildArgs: claudeArgs, onlyReads, default: claude } = await import('../src/adapters/claude.js')
 const { buildArgs: codexArgs, sessionInfo, default: codex } = await import('../src/adapters/codex.js')
+const { buildArgs: agyArgs, default: antigravity } = await import('../src/adapters/antigravity.js')
 const { getFlow, normalize, problem, saveFlow, deleteFlow } = await import('../src/flows.js')
 await store.load()
 
@@ -140,6 +142,11 @@ test('过程：思考、动作都留下，正式回答不重复；知道窗口�
   assert.deepEqual(of(t, 'claude').usage, { used: 50110, window: 200000 })
   assert.deepEqual(of(t, 'codex').trace.map(x => [x.kind, x.text]), [['think', '先比较价格'], ['say', '我先权衡一下'], ['do', '搜索 豆浆机']])
   assert.match(of(t, 'codex').text, /进度说明/)
+})
+
+test('过程：很长的话不截断，写完前也能完整复制', async () => {
+  const t = await ask(fresh(), council('LONGSAY'))
+  assert.equal(of(t, 'codex').trace.find(x => x.kind === 'say').text, '长'.repeat(20_000))
 })
 
 test('到 85% 自动压缩，并告诉用户', async () => {
@@ -1069,4 +1076,42 @@ test('流程画布：新运行保持画布，项目里有独立图片副本，�
   assert.equal((await getFlow('sep')).nodes.length, 1)
   await assert.rejects(send(first, { mode: 'pipeline', pipeline: 'legacy-flow' }), /自己的对话/)
   await assert.rejects(send(first, { mode: 'single', provider: 'claude', text: '其他' }), /自己的对话/)
+})
+
+test('Antigravity：固定 Neon、思考强度从 Medium 开始，支持续聊和结构化输出', async () => {
+  assert.deepEqual(Object.keys(antigravity.capabilities.reasoning.models), ['gemini-4-neon'])
+  assert.deepEqual(Object.keys(antigravity.capabilities.reasoning.efforts), ['medium', 'high', 'xhigh'])
+  assert.equal(antigravity.capabilities.reasoning.defaultEffort, 'medium')
+  assert.throws(() => agyArgs({ effort: 'low' }), /不支持的思考强度/)
+  assert.throws(() => agyArgs({ params: { model: 'gemini-4-carbon' } }), /Gemini 4 Neon/)
+  assert.ok(agyArgs({ effort: 'xhigh', access: 'write' }, 'hi').includes('--mode'))
+
+  const info = await antigravity.detect()
+  assert.equal(info.found, true)
+  assert.equal(info.loggedIn, true)
+  assert.equal(info.version, '1.6.1')
+
+  const c = fresh()
+  const a = await ask(c, { mode: 'single', provider: 'antigravity', text: '你好', tune: { antigravity: { effort: 'high' } } })
+  assert.equal(a.status, 'done')
+  assert.match(a.answers[0].text, /agy收到\[gemini-4-neon high new\]/)
+  assert.deepEqual(a.answers[0].trace.map(x => [x.kind, x.text]), [['think', '先分析问题'], ['do', '搜索 neon']])
+
+  const b = await ask(c, { mode: 'single', provider: 'antigravity', text: '继续' })
+  assert.match(b.answers[0].text, /agy收到\[gemini-4-neon medium resume\]/)
+
+  const structured = await antigravity.run({ prompt: '给我 JSON', cwd: project, schema: { type: 'object', properties: { answer: { type: 'string' } } } })
+  assert.deepEqual(structured.data, { answer: 'ok' })
+})
+
+test('Antigravity：工具没得到允许、回答是空的，自动接着答一次，还是空的就报错', async () => {
+  const notes = []
+  const res = await antigravity.run({ prompt: 'AGY_EMPTY', cwd: project, effort: 'high', onTrace: (kind, text) => kind === 'note' && notes.push(text) })
+  assert.match(res.text, /agy收到\[gemini-4-neon high resume\] 刚才有个工具没有得到允许/)
+  assert.match(res.text, /只允许查看和回答/)
+  assert.equal(notes.length, 1)
+
+  const a = await ask(fresh(), { mode: 'single', provider: 'antigravity', text: 'AGY_EMPTY_ALWAYS' })
+  assert.equal(a.answers[0].status, 'error')
+  assert.match(a.answers[0].error, /没有给出回答/)
 })

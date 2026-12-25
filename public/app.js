@@ -2,8 +2,13 @@ import { tr, english, localizeFlows, statusText } from './i18n.js'
 import { chips, createAttach } from './attach.js'
 import { dragChip } from './drag.js'
 import { createEditor } from './editor.js'
-import { esc, markdown } from './markdown.js'
+import { esc, markdown as toHtml } from './markdown.js'
 import * as motion from './motion.js'
+
+// 代码块右上角带一个复制按钮。块里的内容已经转义，不会误配到这两个标签
+const markdown = src => toHtml(src)
+  .replaceAll('<pre><code>', `<div class="code"><button type="button" class="copy" data-copy><span>${tr('复制')}</span><span>${tr('已复制')}</span></button><pre><code>`)
+  .replaceAll('</code></pre>', '</code></pre></div>')
 
 const $ = s => document.querySelector(s)
 document.documentElement.lang = english ? 'en' : 'zh-CN'
@@ -30,12 +35,15 @@ if (prefs.effort) { prefs.tune.codex ??= { effort: prefs.effort }; delete prefs.
 const savePrefs = () => localStorage.setItem('roundtable', JSON.stringify(prefs))
 
 let setup = { providers: [], flows: [] }, loaded = false
+// 从同一个 Wi-Fi 下的其他设备打开的：选文件夹、开访达、管设备这些只能在那台电脑上做
+const remote = !['localhost', '127.0.0.1'].includes(location.hostname)
 let ready = null // 查完本机有哪些 AI 之后才完成
 let conv = null, source = null, conversations = []
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
   const data = await res.json()
+  if (res.status === 401 && data.pair) location.reload() // 授权被取消了，回到授权页
   if (!res.ok) throw new Error(statusText(data.error) || tr('出错了'))
   if (path === '/api/setup') data.flows = localizeFlows(data.flows)
   if (path === '/api/flows' && !body) return localizeFlows(data)
@@ -316,7 +324,7 @@ function morph(from, to) {
     }
     if (b.nodeType !== 1) { if (a.data !== b.data) a.data = b.data }
     else if (!a.isEqualNode(b)) {
-      for (const { name } of [...a.attributes]) if (name !== 'open' && name !== 'style' && !b.hasAttribute(name)) a.removeAttribute(name)
+      for (const { name } of [...a.attributes]) if (name !== 'open' && name !== 'style' && name !== 'data-copied' && !b.hasAttribute(name)) a.removeAttribute(name)
       for (const { name, value } of b.attributes) if (name !== 'open' && a.getAttribute(name) !== value) { a.setAttribute(name, value); if (name === 'checked') a.checked = true }
       morph(a, b)
     }
@@ -423,22 +431,23 @@ function renderFolder() {
     const flow = editor.flowId ? 'flow' : 'chat'
     if (!el.querySelector('input') || el.dataset.mode !== flow) {
       el.dataset.mode = flow
-      el.innerHTML = `<button type="button" data-folder="pick" title="${tr('选一个文件夹，也可以新建')}">${tr('选择文件夹')}</button><input id="cwd" aria-label="${tr('项目文件夹')}" placeholder="${flow === 'flow' ? tr('不选就在 Roundtable/projects 里新建一个') : tr('项目文件夹的完整路径（可选）')}" value="${flow === 'flow' ? '' : esc(prefs.cwd ?? '')}">`
+      el.innerHTML = `${remote ? '' : `<button type="button" data-folder="pick" title="${tr('选一个文件夹，也可以新建')}">${tr('选择文件夹')}</button>`}<input id="cwd" aria-label="${tr('项目文件夹')}" placeholder="${flow === 'flow' ? tr('不选就在 Roundtable/projects 里新建一个') : tr('项目文件夹的完整路径（可选）')}" value="${flow === 'flow' ? '' : esc(prefs.cwd ?? '')}">`
     }
     return
   }
   el.dataset.mode = ''
   const label = conv.cwd.includes('/data/workspace') ? tr('没有指定项目文件夹') : `${tr('项目：')}${conv.cwd}`
-  if (el.firstChild?.dataset?.folder !== 'open') el.innerHTML = `<button type="button" data-folder="open" title="${tr('在访达中打开')}"></button>`
+  if (el.firstChild?.dataset?.folder !== 'open') el.innerHTML = remote ? `<span data-folder="open" class="path"></span>` : `<button type="button" data-folder="open" title="${tr('在访达中打开')}"></button>`
   if (el.firstChild.textContent !== label) el.firstChild.textContent = label
   el.firstChild.title = conv.cwd
-  const canChoose = editor.flowId && conv.flowId === editor.flowId && !conv.turns.length
+  const canChoose = !remote && editor.flowId && conv.flowId === editor.flowId && !conv.turns.length
   if (canChoose && !el.querySelector('[data-folder=change]')) el.insertAdjacentHTML('beforeend', `<button type="button" data-folder="change">${tr('选择文件夹')}</button>`)
   if (!canChoose) el.querySelector('[data-folder=change]')?.remove()
 }
 $('#folder').addEventListener('click', e => {
   const b = e.target.closest('[data-folder]')
   if (!b) return
+  if (remote) return
   if (b.dataset.folder === 'open') return attempt(() => api(`/api/conversations/${conv.id}/folder`, {}))
   attempt(async () => {
     b.disabled = true; b.textContent = tr('请在弹出的窗口里选')
@@ -591,6 +600,8 @@ function open(c, mount) {
     render()
     if (was !== conv.turns.at(-1)?.status) refreshList().catch(() => {})
   }
+  // 其他设备断线时看一下是不是被取消了授权，是的话回到授权页
+  if (remote) mine.onerror = () => { api('/api/setup').catch(() => {}) }
 }
 
 async function ensureConv() {
@@ -939,6 +950,25 @@ $('main').addEventListener('keydown', e => {
   }
   e.target.closest('.row').querySelector('[data-own], [data-act=revise], [data-act=brief], [data-act=chat], [data-act=more]')?.click()
 })
+// 其他设备用 http 打开时，浏览器不给用剪贴板接口，退回老办法
+async function copyText(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text)
+  const box = document.createElement('textarea')
+  box.value = text; box.style.cssText = 'position:fixed;opacity:0'
+  document.body.append(box); box.select()
+  const ok = document.execCommand('copy')
+  box.remove()
+  if (!ok) throw new Error('copy')
+}
+document.addEventListener('click', async e => {
+  const button = e.target.closest('[data-copy]')
+  if (!button) return
+  try { await copyText(button.parentElement.querySelector('code').textContent) }
+  catch { return notice(tr('没能复制，请手动选中文字复制')) }
+  button.dataset.copied = ''
+  clearTimeout(button._copied)
+  button._copied = setTimeout(() => delete button.dataset.copied, 1600)
+})
 $('#viewer').addEventListener('click', () => $('#viewer').close())
 
 // ---------- 外接工具：说明是什么、哪来的，去哪里添加 ----------
@@ -970,6 +1000,50 @@ document.addEventListener('click', async e => {
     renderOptions(); editor.refresh()
   } catch (err) { drawTools(id, err.message) }
 })
+// ---------- 其他设备：同一个 Wi-Fi 下的手机、电脑，每台都要在这里点「允许」 ----------
+
+const devicesEl = $('#devices'), pairingEl = $('#pairing')
+let shared = null, sharingBusy = false
+const when = t => new Date(t).toLocaleString(english ? 'en' : 'zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const askRow = p => `<li><span><b>${esc(p.name)}</b> ${tr('想用 Roundtable')}<span class="hint"> · ${tr('确认码')} <b class="code">${esc(p.code)}</b></span></span><span class="row"><button type="button" class="primary" data-pair="${esc(p.id)}" data-allow="1">${tr('允许')}</button><button type="button" data-pair="${esc(p.id)}">${tr('拒绝')}</button></span></li>`
+function drawDevices() {
+  const d = shared ?? { sharing: false, links: [], devices: [], pending: [] }
+  $('#devices-btn').dataset.count = d.pending.length || ''
+  pairingEl.hidden = !d.pending.length || devicesEl.open
+  pairingEl.innerHTML = d.pending.length ? `<ul>${d.pending.map(askRow).join('')}</ul><p class="hint">${tr('确认码要和那台设备上显示的一样。不认识的设备点拒绝。')}</p>` : ''
+  if (!devicesEl.open) return
+  devicesEl.innerHTML = `<form method="dialog"><h2 id="devices-title">${tr('其他设备')}</h2>
+    <p>${tr('让同一个 Wi-Fi 下你自己的手机、电脑也能用这里的 Roundtable。AI 还是在这台电脑上跑，用的是这台电脑登录的账号和额度。')}</p>
+    <label class="switch"><input type="checkbox" data-sharing ${d.sharing ? 'checked' : ''} ${sharingBusy ? 'disabled' : ''}><span>${tr('开放给同一个 Wi-Fi 下的设备')}</span></label>
+    ${d.sharing ? `<h3>${tr('在那台设备的浏览器里打开')}</h3>${d.links.length ? `<ul class="links">${d.links.map(l => `<li><code>${esc(l)}</code></li>`).join('')}</ul>` : `<p class="hint">${tr('这台电脑现在没有连上 Wi-Fi 或局域网')}</p>`}
+      <p class="hint">${tr('第一次打开会请求授权，在这里点「允许」就行。这台电脑要开着，Roundtable 也要在运行。')}</p>` : ''}
+    ${d.pending.length ? `<h3>${tr('等你授权')}</h3><ul class="asks">${d.pending.map(askRow).join('')}</ul>` : ''}
+    <h3>${tr('已授权的设备')}</h3>
+    ${d.devices.length ? `<ul class="known">${d.devices.map(x => `<li><span><b>${esc(x.name)}</b><span class="hint">${tr('授权于')} ${when(x.addedAt)} · ${tr('最近使用')} ${when(x.lastSeen)}</span></span><button type="button" data-revoke="${esc(x.id)}">${tr('取消授权')}</button></li>`).join('')}</ul>` : `<p class="hint">${tr('还没有')}</p>`}
+    <p class="hint">${tr('只授权你自己的设备。在公司、咖啡店这类公共 Wi-Fi 上，建议把开关关掉。')}</p>
+    <div class="row"><button>${tr('关闭')}</button></div></form>`
+}
+async function loadDevices() {
+  if (remote) return
+  const next = await api('/api/devices')
+  // 没变就不重画，免得打断正在点的东西
+  if (JSON.stringify(next) !== JSON.stringify(shared)) { shared = next; drawDevices() }
+}
+// 开着的时候隔两秒看一下有没有新设备在等
+setInterval(() => { if (!remote && (shared?.sharing || devicesEl.open) && !document.hidden) loadDevices().catch(() => {}) }, 2000)
+document.addEventListener('click', e => {
+  if (e.target.closest('#devices-btn')) { devicesEl.showModal(); drawDevices(); attempt(loadDevices) }
+  const pair = e.target.closest('[data-pair]'), revoke = e.target.closest('[data-revoke]')
+  if (pair) attempt(async () => { shared = await api('/api/devices/decide', { id: pair.dataset.pair, allow: Boolean(pair.dataset.allow) }); drawDevices() })
+  if (revoke && confirm(tr('取消授权后，这台设备要重新请求才能用。确定吗？'))) attempt(async () => { shared = await api(`/api/devices/${revoke.dataset.revoke}/revoke`, {}); drawDevices() })
+})
+devicesEl.addEventListener('change', e => {
+  if (!e.target.matches('[data-sharing]')) return
+  sharingBusy = true; drawDevices()
+  attempt(async () => { try { shared = await api('/api/devices/sharing', { on: e.target.checked }) } finally { sharingBusy = false; drawDevices() } })
+})
+devicesEl.addEventListener('close', drawDevices)
+
 // 后台重启过（一般是更新了），这个网页还是旧的：提示刷新一下
 let serverStart
 async function checkVersion() {
@@ -997,6 +1071,10 @@ attempt(async () => {
   await ready
   $('#providers').innerHTML = setup.providers.map(p => `<div title="${esc(p.version ?? '')}">${dot(`${p.id}${usable(p) ? '' : ' off'}`)} ${esc(p.name)}${usable(p) ? (p.subscription ? ` ${tr('· Codex 订阅')}` : '') : `${english ? ' · ' : '：'}${esc(statusText(p.hint) ?? tr('不可用'))}`}</div>`).join('')
   renderOptions(); motion.optionsReady()
+  if (!remote) {
+    $('#providers').insertAdjacentHTML('afterend', `<button type="button" id="devices-btn" class="devices-btn">${tr('其他设备')}</button>`)
+    if (setup.sharing) loadDevices().catch(() => {})
+  }
   const [, flowId, convId] = location.hash.match(/^#flow\/([^/]+)\/(.*)$/) ?? [null, null, location.hash.slice(1)]
   const saved = conversations.find(c => c.id === convId)
   if (flowId || saved?.flowId) await openFlow(flowId ? decodeURIComponent(flowId) : saved.flowId, { conversationId: convId })

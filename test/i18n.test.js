@@ -13,7 +13,7 @@ const load = async lang => {
 
 test('UI labels have English translations and preserve the original Chinese', async () => {
   const en = await load('en'), zh = await load('zh')
-  for (const file of ['app', 'attach', 'editor']) {
+  for (const file of ['app', 'attach', 'editor', 'pair']) {
     for (const [, key] of read('public/' + file + '.js').matchAll(/\btr\('([^']+)'\)/g)) {
       assert.equal(zh.tr(key), key)
       assert.doesNotMatch(en.tr(key), /\p{Script=Han}/u, key)
