@@ -168,7 +168,7 @@ function trace(conv, slot, kind, text, more) {
 }
 
 // asking：可以中途问用户时，传这条消息（turn）
-// draft：固定格式里边写边给用户看的那个字段
+// draft：固定格式里边写边给用户看的字段，可以有几个
 async function runInto(conv, slot, { doneStatus = 'done', asking, draft, ...req }) {
   Object.assign(slot, { status: 'running', startedAt: Date.now(), endedAt: undefined, error: undefined, progress: undefined, trace: [], draft: undefined })
   changed(conv)
@@ -199,7 +199,7 @@ async function runInto(conv, slot, { doneStatus = 'done', asking, draft, ...req 
       cwd: conv.cwd, access: 'read', dirs: req.access === 'none' ? [] : foldersOf(filesIn(conv)), ...req, ...extra,
       onProgress: p => { if (!slot.asks?.length) { slot.progress = p; changed(conv) } },
       onTrace: (kind, text, more) => trace(conv, slot, kind, text, more),
-      onDraft: json => { const text = draft && draftOf(json, draft); if (text && text !== slot.draft) { slot.draft = text; changed(conv, 250) } },
+      onDraft: json => { const text = [draft ?? []].flat().map(k => draftOf(json, k)).filter(Boolean).join('\n\n'); if (text && text !== slot.draft) { slot.draft = text; changed(conv, 250) } },
       onAsk: what => askUser(conv, slot, req.signal, what),
       granted: path => granted(conv, path),
       onFolder: what => askFolder(conv, slot, req.signal, what),
@@ -245,6 +245,11 @@ export function describeTurn(turn, provider) {
   if (turn.mode === 'multi') {
     return turn.rounds.flatMap((r, i) => [`用户${i ? `追问${r.to ? ` ${memberName(turn, r.to)}` : ''}` : '问'}：${clip(r.question)}${i ? '' : told(turn)}${listFiles(r.given)}`,
       ...r.answers.filter(a => a.status === 'done').map(a => `${memberName(turn, a.label)} 答：${clip(a.text)}`)]).join('\n')
+  }
+  // 主持人直接写好的，没有经过讨论。后面可能要接着改，尽量给全
+  if (turn.phase === 'brief' && turn.brief.answer) {
+    const more = turn.brief.messages.filter(m => m.from === 'user').map(m => `\n用户补充：${clip(m.text)}`).join('')
+    return `用户问：${clip(turn.text)}${more}${listFiles(turn.files)}\n主持人直接写好了：\n${clip(turn.brief.answer, 40_000)}`
   }
   if (turn.mode === 'council') {
     const r = turn.merge?.result
@@ -310,7 +315,25 @@ async function runSingle(conv, turn, signal) {
 
 // ---------- 梳理：主持人或监工先和用户把事情聊清楚 ----------
 
-const BRIEF_SCHEMA = obj({ message: str, topic: str, questions: arr(str) })
+// 会议：主持人先判断要不要讨论。不用讨论的（比如把聊好的整理成提示词）自己直接写在 answer 里
+const BRIEF_SCHEMA = obj({ next: { type: 'string', enum: ['answer', 'discuss'] }, message: str, answer: str, topic: str, questions: arr(str) })
+const BRIEF_RULE = `先看懂用户这句话真正要什么，再填 next：
+- answer：不需要专家再讨论，你现在就自己写完。包括：把前面已经聊好的内容总结、整理、改写成某样东西（提示词、任务书、文档、清单、邮件等）；修改刚写好的东西；对前面的结论问一个你能直接答清楚的问题；用户说了不用讨论、直接给。
+- discuss：还没有结论的新问题，需要几位专家给出判断和取舍；或者用户明确要大家讨论。
+例子：前面已经讨论过，用户说「你来给我生成 prompt，我去让 Claude 开发」「总结一下」，是 answer，不要再组织专家去写这份 prompt。只有要写的东西依赖一个前面完全没谈过的重大决定时，才用 discuss。
+
+next 是 answer 时：
+- answer：直接写出完整的成品，拿去就能用，不要开场白，不要只写提纲。以前面讨论的结论和用户拍板的选择为准，重要的要求、数字、限制都要写进去，不要编造。写给别的 AI 用的提示词，对方没看过这里的对话，所以要能独立看懂。
+- 还没定的小细节，按前面的结论选最合理的做法直接写完，不要停下来问。
+- message：一两句话说明写好了什么；你替用户定了哪些细节，在这里列出来，最多 3 条，方便用户改。
+- topic 给空字符串，questions 给空数组。
+
+next 是 discuss 时：
+- message：对用户说的话，简短说明你的理解和建议。
+- topic：整理好的议题，会原样发给专家。要完整、可以独立看懂，写清目标、背景、限制和要回答的重点。不要编造用户没说的事实，不确定的写成假设。
+- questions：还需要用户回答的问题，最多 3 个，只问真正影响结果的；没有就给空数组。
+- answer 给空字符串，不要自己回答问题。`
+const DIRECT = '\n\n用户已经决定这次不讨论：next 必须填 answer，现在就由你直接写完。'
 // 监工梳理时还可以改流程：给出改完后的完整任务列表
 const PLAN_AGENT = obj({ id: str, provider: str, split: { type: 'string', enum: ['', ...SPLITS] }, why: str })
 const PLAN_STEP = obj({ id: str, title: str, agent: str, after: arr(str), prompt: str, image: bool, check: { type: 'string', enum: ['auto', 'me', 'none'] }, browser: bool, mcpServers: arr(str) })
@@ -450,17 +473,18 @@ function planDiff(flow, next) {
 
 function briefPrompt(conv, turn, info) {
   const role = turn.mode === 'council'
-    ? `你是讨论会的主持人。用户会先把想讨论的问题告诉你，你负责梳理清楚，再分发给 ${turn.members.length} 位专家讨论。现在只做梳理，不要自己回答问题。`
+    ? `你是讨论会的主持人。用户会先把想讨论的问题告诉你，需要讨论的，你负责梳理清楚，再分发给 ${turn.members.length} 位专家；不需要讨论的，你自己直接写完。`
     : `你是流水线的监工。用户会先把需求告诉你，你负责梳理清楚、安排好流水线，再交给流水线执行，之后由你检查每个任务的结果。现在只做梳理和安排，不要自己动手做任务。
 
 ${info}`
   const what = turn.input || turn.text
   return withContext(conv, null, `${role}
 
-请输出：
+${turn.mode === 'council' ? BRIEF_RULE : `请输出：
 - message：对用户说的话，简短说明你的理解和建议。
-- topic：整理好的${turn.mode === 'council' ? '议题' : '需求'}，会原样发给${turn.mode === 'council' ? '专家' : '每个任务'}。要完整、可以独立看懂，写清目标、背景、限制和要回答的重点。不要编造用户没说的事实，不确定的写成假设。
-- questions：还需要用户回答的问题，最多 3 个，只问真正影响结果的；没有就给空数组。${turn.steps ? '\n- plan：见上面的说明。' : ''}
+- topic：整理好的需求，会原样发给每个任务。要完整、可以独立看懂，写清目标、背景、限制和要回答的重点。不要编造用户没说的事实，不确定的写成假设。
+- questions：还需要用户回答的问题，最多 3 个，只问真正影响结果的；没有就给空数组。
+- plan：见上面的说明。`}
 用用户的语言。
 
 <用户的话>
@@ -475,11 +499,12 @@ async function runBrief(conv, turn, signal) {
   const pipeline = Boolean(turn.steps)
   const canvas = pipeline && await workspaceFlow(conv, turn.flowId)
   const info = pipeline ? await planInfo(conv, canvas && !canvas.error ? { ...turn, ...canvasTurn(canvas) } : turn) : ''
+  const direct = !pipeline && brief.direct ? DIRECT : ''
   const res = await runInto(conv, brief, {
     // 同一家同时主持和参会时，给可以继续追问的专家留出主会话。
     background: !pipeline && turn.members.some(m => m.provider === brief.provider),
-    signal, images, tune: turn.supervisorTune, schema: pipeline ? PLAN_BRIEF_SCHEMA : BRIEF_SCHEMA, draft: 'message', sessionId: brief.sessionId,
-    prompt: more ? `${info}\n用户补充：\n${say}${text}\n\n请更新梳理结果，按同样的格式完整输出${pipeline ? '，plan 也要完整给出（要改流程就列出完整任务列表）' : ''}。` : briefPrompt(conv, turn, info) + (say ? `\n\n用户补充：\n${say}` : '') + text,
+    signal, images, tune: turn.supervisorTune, schema: pipeline ? PLAN_BRIEF_SCHEMA : BRIEF_SCHEMA, draft: pipeline ? 'message' : ['message', 'answer'], sessionId: brief.sessionId,
+    prompt: more ? `${info}\n用户补充：\n${say}${text}\n\n${pipeline ? '请更新梳理结果，按同样的格式完整输出，plan 也要完整给出（要改流程就列出完整任务列表）。' : `请按用户的补充重新判断，完整输出。\n\n${BRIEF_RULE}${direct}`}` : briefPrompt(conv, turn, info) + (say ? `\n\n用户补充：\n${say}` : '') + direct + text,
   })
   if (!res) { turn.status = brief.status; turn.error = brief.error; return }
   if (pipeline) {
@@ -506,6 +531,14 @@ async function runBrief(conv, turn, signal) {
   brief.pending = brief.text = brief.given = undefined
   brief.messages.push({ from: 'ai', text: res.data.message, questions: res.data.questions })
   brief.topic = res.data.topic
+  brief.direct = undefined
+  // 主持人判断不用讨论，已经写好了：这条到此结束，用户接着说就是新的一条
+  if (!pipeline && (res.data.next === 'answer' || direct) && res.data.answer.trim()) {
+    brief.answer = res.data.answer.trim()
+    brief.topic = undefined
+    turn.status = 'done'
+    return
+  }
   if (pipeline) await nameProject(conv, turn, res.data.folder)
   turn.status = 'waiting'
   // 自动批准：没有要问的就直接按监工安排的开始
@@ -592,7 +625,22 @@ async function actBrief(conv, turn, body, files) {
     need(['error', 'cancelled'].includes(turn.status), '这条不需要重试')
     return again()
   }
+  // 主持人直接写好了，用户还是想听听大家的：把这一版交给专家去改进
+  if (body.type === 'discuss') {
+    need(turn.brief.answer && turn.status === 'done', '现在不需要讨论')
+    turn.brief.topic = `主持人先写了一版，如下。请检查有没有遗漏、错误或更好的做法，并给出改进后的完整版本。\n\n${turn.brief.answer}`
+    return start(conv, turn)
+  }
   need(turn.status === 'waiting', '现在不需要确认')
+  // 用户说不用讨论了，让主持人直接写。输入框里写了话就一起带上
+  if (body.type === 'direct') {
+    need(turn.mode === 'council', '不认识的操作')
+    turn.brief.direct = true
+    turn.brief.pending = (typeof body.text === 'string' && body.text.trim()) || '不用讨论了，直接写给我'
+    turn.brief.given = files
+    turn.files = [...(turn.files ?? []), ...files]
+    return again()
+  }
   if (body.type === 'brief') {
     const text = typeof body.text === 'string' ? body.text.trim() : ''
     need(text || files.length, '写一下要补充什么')

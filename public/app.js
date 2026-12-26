@@ -160,9 +160,11 @@ function renderBrief(t) {
   // 监工改的流程梳理完就摆到画布上了；等着开始时可以撤回，撤回了还能改回来
   const plan = !council && b.plan, fresh = plan && waiting && plan.base
   const undoPlan = fresh ? `<button type="button" data-act="plan" data-use="${plan.off ? 1 : 0}">${plan.off ? tr('改回监工的安排') : tr('撤回监工的改动')}</button>` : ''
-  const go = waiting ? withFiles(`${t.id}-brief`, pick => `<button type="button" class="primary" data-act="approve">${council ? tr('开始思考') : tr('可以，开始流程')}</button>${undoPlan}<textarea rows="1" class="grow" data-k="${t.id}-brief" data-attach="${t.id}-brief" data-brief placeholder="${tr('回答或补充')}" aria-label="${tr('回答或补充')}"></textarea>${pick}<button type="button" data-act="brief">${tr('发送')}</button>`) : ''
+  const go = waiting ? withFiles(`${t.id}-brief`, pick => `<button type="button" class="primary" data-act="approve">${council ? tr('开始思考') : tr('可以，开始流程')}</button>${undoPlan}${council ? `<button type="button" data-act="direct">${tr('不用讨论，直接写')}</button>` : ''}<textarea rows="1" class="grow" data-k="${t.id}-brief" data-attach="${t.id}-brief" data-brief placeholder="${tr('回答或补充')}" aria-label="${tr('回答或补充')}"></textarea>${pick}<button type="button" data-act="brief">${tr('发送')}</button>`) : ''
+  // 主持人判断不用讨论，直接写好的成品
+  const answer = b.answer && t.phase === 'brief' ? `<section class="advice"><div class="md summary">${markdown(b.answer)}</div><div class="handoff"><button type="button" class="primary copy-all" data-copy="${t.id}"><span>${tr('复制全文')}</span><span>${tr('已复制')}</span></button><button type="button" data-handoff="${t.id}">${tr('交给流程画布去做')}</button>${isLast(t) && t.status === 'done' ? `<button type="button" data-act="discuss">${tr('还是让大家讨论一下')}</button>` : ''}</div></section>` : ''
   const err = !council && b.planError && waiting ? `<p class="notice">${tr('监工想改流程，但改出来的流程用不了：')}${esc(statusText(b.planError) ?? b.planError)}</p>` : ''
-  return `${talk}${pending}${topic}${plan ? renderPlan(t, plan, fresh) : ''}${err}${notes(b)}${go}`
+  return `${talk}${pending}${topic}${plan ? renderPlan(t, plan, fresh) : ''}${err}${notes(b)}${answer}${go}`
 }
 
 // 监工安排的新流程：每个任务新加、改过还是没变，点开看任务简介
@@ -288,8 +290,8 @@ function renderFollowups(t) {
 // 会议的结论交给流程画布：打开上次用的流程，把结论填进需求框
 function handoff(t) {
   const r = t.merge.result
-  const picked = r.disagreements.map((d, i) => t.decisions?.[i] && `- ${named(t, d.topic)}：${t.decisions[i]}`).filter(Boolean)
-  const text = [english ? 'Carry out what the meeting decided.' : '按会议室讨论出来的结论去做。', `${english ? 'Question' : '问题'}：${t.text}`,
+  const picked = (r?.disagreements ?? []).map((d, i) => t.decisions?.[i] && `- ${named(t, d.topic)}：${t.decisions[i]}`).filter(Boolean)
+  const text = !r ? t.brief.answer : [english ? 'Carry out what the meeting decided.' : '按会议室讨论出来的结论去做。', `${english ? 'Question' : '问题'}：${t.text}`,
     `${english ? 'Conclusion' : '结论'}：\n${named(t, r.summary)}`, picked.length ? `${english ? 'My decisions' : '我拍板的选择'}：\n${picked.join('\n')}` : ''].filter(Boolean).join('\n\n')
   return attempt(async () => {
     await ready
@@ -893,12 +895,12 @@ document.addEventListener('click', e => {
 
 const stepOf = el => el.closest('[data-step]')?.dataset.step
 // 带附件的小输入框：取出文字和附件发出去，没发成功就放回去
-async function sendRow(b, body, field) {
+async function sendRow(b, body, field, blank = false) {
   const input = b.closest('.row').querySelector('[data-attach]'), key = input.dataset.attach, text = input.value
   const path = `/api/conversations/${conv.id}/turns/${b.closest('[data-turn]').dataset.turn}`
   await attempt(async () => {
     await attach.settle(key, text)
-    if (!text.trim() && !attach.has(key)) return input.focus()
+    if (!blank && !text.trim() && !attach.has(key)) return input.focus()
     const files = attach.take(key)
     const put = v => { for (const n of document.querySelectorAll(`[data-k="${CSS.escape(key)}"]:is(input, textarea)`)) if (!v || !n.value) { n.value = v; fit(n) } }
     put('')
@@ -940,6 +942,7 @@ $('main').addEventListener('click', async e => {
   if (b.dataset.act === 'skipStep' && !await sure(tr('从画布移除这个任务，连接前后步骤并继续运行？'), '', tr('跳过并移除'))) return
   if (b.dataset.act === 'revise') sendRow(b, { type: 'revise', step: stepOf(b) }, 'feedback')
   else if (b.dataset.act === 'brief') sendRow(b, { type: 'brief' }, 'text')
+  else if (b.dataset.act === 'direct') sendRow(b, { type: 'direct' }, 'text', true)
   else if (b.dataset.act === 'more') {
     b.closest('.pane').querySelector('.pane-body').scrollTop = 1e9
     sendRow(b, { type: 'more', member: b.dataset.member }, 'text')
@@ -975,7 +978,7 @@ $('main').addEventListener('keydown', e => {
 document.addEventListener('click', async e => {
   const button = e.target.closest('[data-copy]')
   if (!button) return
-  try { await navigator.clipboard.writeText(button.parentElement.querySelector('code').textContent) }
+  try { await navigator.clipboard.writeText(button.dataset.copy ? conv.turns.find(t => t.id === button.dataset.copy).brief.answer : button.parentElement.querySelector('code').textContent) }
   catch { return notice(tr('没能复制，请手动选中文字复制')) }
   button.dataset.copied = ''
   clearTimeout(button._copied)

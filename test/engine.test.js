@@ -136,6 +136,28 @@ test('会商：先和主持人梳理，补充后再分发', async () => {
   assert.equal(t.status, 'done'); assert.match(of(t, 'codex').text, /主持人梳理后的议题：\n梳理:西瓜/)
 })
 
+test('会商：不用讨论的，主持人直接写好；接着改时带上这一版；也可以改成让大家讨论', async () => {
+  const c = fresh()
+  const t = await ask(c, council('WRITEIT 把刚才的整理成提示词', { brief: true }))
+  assert.equal(t.status, 'done'); assert.equal(t.rounds, undefined); assert.equal(t.brief.topic, undefined)
+  assert.equal(t.brief.answer, '# 成品\n写好的提示词')
+  const next = await ask(c, { mode: 'single', provider: 'codex', text: '第一段再短一点' })
+  assert.match(next.answers[0].text, /主持人直接写好了：\n# 成品\n写好的提示词/)
+  const d = await ask(c, council('WRITEIT 再来一份', { brief: true }))
+  await act(c, d.id, { type: 'discuss' }); await idle(c)
+  assert.equal(d.status, 'done'); assert.ok(d.merge.result); assert.match(of(d, 'codex').text, /主持人先写了一版[\s\S]*写好的提示词/)
+})
+
+test('会商：主持人想拿去讨论时，用户可以让它直接写', async () => {
+  const c = fresh()
+  const t = await ask(c, council('芒果', { brief: true }))
+  assert.equal(t.status, 'waiting')
+  await act(c, t.id, { type: 'direct', text: '' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.equal(t.rounds, undefined); assert.match(t.brief.answer, /成品/)
+  assert.equal(t.brief.messages[1].text, '不用讨论了，直接写给我'); assert.equal(t.brief.direct, undefined)
+  await assert.rejects(act(c, t.id, { type: 'direct' }))
+})
+
 test('过程：思考、动作都留下，正式回答不重复；知道窗口用了多少', async () => {
   const t = await ask(fresh(), council('题目'))
   assert.deepEqual(of(t, 'claude').trace.map(x => [x.kind, x.text]), [['think', '先想一想'], ['do', '搜索 豆浆']])

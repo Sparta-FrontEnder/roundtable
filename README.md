@@ -49,6 +49,8 @@ To see how several assistants answer without a host summary, choose **Ask severa
 
 Choose **Council**. Select a host and participants. For one round, set both round controls to **1**. Leave **Refine my question** off to send the prompt directly. Turn it on if you want the host to draft a brief for you to review before selecting **Start discussion**.
 
+With it on, the host also decides whether a message needs a discussion at all. Once you have talked something through, ask for “a prompt I can hand to Claude” and the host writes it from the conclusions so far, ready to copy. If it still suggests a discussion, select **Skip discussion, write it now**. To hear from the panel after all, select **Discuss it anyway**.
+
 > Should our first neighborhood photo walk follow a fixed route or let people wander? We have 60 minutes, 12 beginners and one host. Suggest a simple plan in English, under 100 words.
 
 Open each assistant’s response below the summary. Both suggest a fixed route. GPT leaves 45 minutes for the walk, while Claude reserves more time for introductions and sharing. Use **Ask GPT** or **Ask Claude** to follow up privately within that conversation.

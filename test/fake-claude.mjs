@@ -63,7 +63,7 @@ if (args.includes('--json-schema')) {
       return /REDOLAST/.test(prompt.split('<用户的话>').at(-1)) ? { message: `是后面没做到位，让它重做${prompt.includes('状态="用户已确认"') ? '（前面已确认）' : ''}`, redo: [{ step: ids.at(-1), task: /NEWTASK/.test(prompt.split('<用户的话>').at(-1)) ? '3 个人物分开画，每人一张' : '', feedback: '插画照效果图画' }, { step: 'nope', task: '', feedback: 'x' }] } : { message: '图没问题，你想改哪里？', redo: [] }
     },
     settled: () => ({ note: 'A 和 B 接近了', settled: !prompt.includes('ARGUE'), focus: ['价格'] }),
-    questions: () => ({ message: args.includes('--resume') ? '更新了' : '理解了', topic: `梳理:${prompt.match(/芒果|西瓜/g)?.at(-1) ?? ''}`, questions: prompt.includes('NOQ') ? [] : ['预算多少？'],
+    questions: () => ({ ...keys.includes('next') && (/WRITEIT|next 必须填 answer/.test(prompt.split('<用户的话>').at(-1)) ? { next: 'answer', answer: '# 成品\n写好的提示词' } : { next: 'discuss', answer: '' }), message: args.includes('--resume') ? '更新了' : '理解了', topic: `梳理:${prompt.match(/芒果|西瓜/g)?.at(-1) ?? ''}`, questions: prompt.includes('NOQ') ? [] : ['预算多少？'],
       ...keys.includes('plan') && { plan: plan() }, ...keys.includes('folder') && { folder: prompt.includes('自动新建') ? '芒果:项目/画图' : '' } }),
     pass: () => {
       const result = prompt.split('<结果>')[1]

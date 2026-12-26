@@ -51,7 +51,7 @@ if (process.argv[2] === 'app-server') {
     const fixtures = {
       settled: { settled: true, focus: [], note: '' },
       consensus: { summary: '总结', consensus: [], supplements: [], disagreements: [] },
-      questions: { message: '梳理', questions: [], topic: '议题', ...(schema.includes('plan') && { plan, folder: '' }) },
+      questions: { message: '梳理', questions: [], topic: '议题', ...(schema.includes('next') && { next: 'discuss', answer: '' }), ...(schema.includes('plan') && { plan, folder: '' }) },
       pass: { pass: true, comment: '完成', feedback: '' },
       redo: { message: '答复', redo: [], plan },
     }

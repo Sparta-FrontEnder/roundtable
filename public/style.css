@@ -111,7 +111,7 @@ h1 { font-size: 20px; margin: 0; flex: 1; overflow: hidden; text-overflow: ellip
 .md pre { overflow-x: auto; padding: 16px; background: var(--bg); border: 1.5px solid var(--line); border-radius: var(--r-in); font-size: 15px; line-height: 1.6; } .md code { font-family: var(--mono); font-size: .9em; }
 .md .code { display: grid; margin: 1em 0; } .md .code > * { grid-area: 1 / 1; min-width: 0; } .md .code pre { margin: 0; padding-top: 52px; }
 /* 长代码块往下滚时，按钮一直停在看得见的地方 */
-.copy { position: sticky; z-index: 1; top: 8px; justify-self: end; align-self: start; margin: 8px; min-height: 34px; padding: 2px 12px; font-size: 14px; } .copy:not([data-copied]) span:last-child, .copy[data-copied] span:first-child { display: none; } .copy[data-copied] { background: var(--peach); }
+.copy { position: sticky; z-index: 1; top: 8px; justify-self: end; align-self: start; margin: 8px; min-height: 34px; padding: 2px 12px; font-size: 14px; } .copy:not([data-copied]) span:last-child, .copy[data-copied] span:first-child { display: none; } .copy[data-copied] { background: var(--peach); } .copy-all:not([data-copied]) span:last-child, .copy-all[data-copied] span:first-child { display: none; }
 .md blockquote { margin: .6em 0; padding-left: 14px; border-left: 3px solid var(--peach); color: var(--soft); }
 .table { overflow-x: auto; } table { border-collapse: collapse; font-size: var(--t-meta); } th, td { border-bottom: 1.5px solid var(--line); padding: 8px 16px 8px 0; text-align: left; }
 .error { color: var(--bad); margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; } .hint { color: var(--soft); font-size: var(--t-meta); line-height: 1.5; margin: 6px 0; }
