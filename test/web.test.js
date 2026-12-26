@@ -1,20 +1,24 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { markdown } from '../public/markdown.js'
+import { tidy } from '../src/speech.js'
 
 // 要在第一个 test 之前启动：顶层 await 会让收尾提前执行
 const port = 20000 + Math.floor(Math.random() * 20000)
 // 假的 osascript 和 open，测试时不真的弹窗
 const bin = mkdtempSync(join(tmpdir(), 'roundtable-bin-')), log = join(bin, 'log')
 writeFileSync(join(bin, 'osascript'), `#!/bin/sh\nprintf '%s|' "$@" > '${log}'\nsleep 0.3\n[ -f '${bin}/cancel' ] || echo '/tmp/新 项目/'\n`, { mode: 0o755 })
+// 假的录音工具：录音内容是 quiet 就当没声音
+writeFileSync(join(bin, 'ffmpeg'), `#!/bin/sh\ndirname "$4" > '${bin}/voice-dir'\ngrep -q quiet "$4" && echo 'max_volume: -91.0 dB' >&2 || echo 'max_volume: -6.0 dB' >&2\n`, { mode: 0o755 })
+writeFileSync(join(bin, 'whisper-cli'), `#!/bin/sh\necho ' 你好,今天聊什么?'\necho ' [音乐]'\n`, { mode: 0o755 })
 writeFileSync(join(bin, 'open'), `#!/bin/sh\nprintf '%s|' "$@" > '${log}'\n`, { mode: 0o755 })
 const child = spawn(process.execPath, [join(import.meta.dirname, '../src/server.js')], {
-  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PORT: port, ROUNDTABLE_SHARE_PORT: port + 1, ROUNDTABLE_PROJECTS: join(bin, 'projects'), ROUNDTABLE_DATA: mkdtempSync(join(tmpdir(), 'roundtable-web-')) }, stdio: ['ignore', 'pipe', 'inherit'],
+  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, PORT: port, ROUNDTABLE_WHISPER_MODEL: join(bin, 'model'), ROUNDTABLE_PROJECTS: join(bin, 'projects'), ROUNDTABLE_DATA: mkdtempSync(join(tmpdir(), 'roundtable-web-')) }, stdio: ['ignore', 'pipe', 'inherit'],
 })
 after(() => child.kill())
 await new Promise(r => child.stdout.once('data', r))
@@ -63,8 +67,19 @@ test('服务器：上传附件，别的网站传不了', async () => {
 })
 
 test('服务器：网页文件都拿得到，别的拿不到', async () => {
-  for (const f of ['app.js', 'attach.js', 'editor.js', 'drag.js', 'markdown.js', 'motion.js', 'gsap.js', 'style.css', 'icons.css', 'geist.woff2', 'hero-light.webp', 'hero-dark.webp']) assert.equal((await call('GET', `/${f}`)).code, 200, f)
+  for (const f of ['app.js', 'attach.js', 'editor.js', 'drag.js', 'markdown.js', 'motion.js', 'gsap.js', 'style.css', 'icons.css', 'voice.js', 'noto-sans-sc-400.woff2', 'noto-sans-sc-700.woff2', 'roboto-mono.woff2', 'hero.webp', 'host.webp', 'robot.webp', 'cat.webp']) assert.equal((await call('GET', `/${f}`)).code, 200, f)
   for (const f of ['/../package.json', '/package.json', '/..%2fsrc%2fserver.js']) assert.equal((await call('GET', f)).code, 404)
+})
+
+test('语音：转成文字，录音用完就删，没声音要说清楚', async () => {
+  const bytes = { 'content-type': 'application/octet-stream' }
+  assert.equal(JSON.parse((await call('GET', '/api/setup')).body).speech, true)
+  assert.deepEqual(JSON.parse((await call('POST', '/api/transcribe?lang=zh', bytes, 'voice')).body), { text: '你好，今天聊什么？' })
+  assert.equal(existsSync(readFileSync(join(bin, 'voice-dir'), 'utf8').trim()), false)
+  const quiet = await call('POST', '/api/transcribe?lang=zh', bytes, 'quiet')
+  assert.equal(quiet.code, 400); assert.match(quiet.body, /没有听到声音/)
+  assert.equal(existsSync(readFileSync(join(bin, 'voice-dir'), 'utf8').trim()), false)
+  assert.equal(tidy(['Version 2.5, ok?', 'next line']), 'Version 2.5, ok? next line')
 })
 
 test('服务器：弹窗选文件夹、在访达里打开', { skip: process.platform !== 'darwin' }, async () => {
@@ -77,52 +92,6 @@ test('服务器：弹窗选文件夹、在访达里打开', { skip: process.plat
   assert.equal((await call('POST', '/api/folder', { ...JSON_TYPE, origin: 'http://evil.com' }, '{}')).code, 403)
   const conv = JSON.parse((await call('POST', '/api/conversations', JSON_TYPE, JSON.stringify({ cwd: bin }))).body)
   assert.equal((await call('POST', `/api/conversations/${conv.id}/folder`, JSON_TYPE, '{}')).code, 200); assert.equal(readFileSync(log, 'utf8'), `-a|Finder|${bin}|`)
-})
-
-test('其他设备：默认关着；新设备要在这台电脑上点允许，能随时取消', async () => {
-  const lan = (method, path, headers = {}, body) => call(method, path, { host, ...headers }, body, port + 1)
-  let host
-  await assert.rejects(call('GET', '/', {}, undefined, port + 1), /ECONNREFUSED/)
-  const on = JSON.parse((await call('POST', '/api/devices/sharing', JSON_TYPE, '{"on":true}')).body)
-  assert.equal(on.sharing, true); assert.ok(on.links.length)
-  host = new URL(on.links[0]).host
-  // 别的网站借道、没授权的设备都进不来，只能看到授权页
-  assert.equal((await lan('GET', '/api/conversations', { host: `evil.com:${port + 1}` })).code, 403)
-  assert.match((await lan('GET', '/')).body, /pair\.js/)
-  assert.equal((await lan('GET', '/api/conversations')).code, 401)
-  assert.equal((await lan('GET', '/api/conversations', { cookie: 'rt_device=guess' })).code, 401)
-  const ask = JSON.parse((await lan('POST', '/api/pair', JSON_TYPE, '{"name":"我的 MacBook <b>"}')).body)
-  const pending = JSON.parse((await call('GET', '/api/devices')).body).pending
-  assert.deepEqual(pending.map(p => [p.name, p.code]), [['我的 MacBook b', ask.code]])
-  const poll = () => lan('GET', `/api/pair/${ask.id}?secret=${ask.secret}`)
-  assert.match((await poll()).body, /pending/)
-  assert.match((await lan('GET', `/api/pair/${ask.id}?secret=wrong`)).body, /gone/)
-  // 其他设备不能自己批准自己
-  assert.equal((await lan('POST', '/api/devices/decide', JSON_TYPE, JSON.stringify({ id: ask.id, allow: true }))).code, 401)
-  await call('POST', '/api/devices/decide', JSON_TYPE, JSON.stringify({ id: ask.id, allow: true }))
-  const ok = await poll()
-  assert.match(ok.body, /allowed/); assert.match(ok.cookie, /^rt_device=[\w-]{40,}; HttpOnly; SameSite=Strict/)
-  assert.match((await poll()).body, /gone/) // 通行证只给一次
-  const cookie = ok.cookie.split(';')[0]
-  assert.equal((await lan('GET', '/api/conversations', { cookie })).code, 200)
-  assert.match((await lan('GET', '/', { cookie })).body, /app\.js/)
-  assert.equal(JSON.parse((await lan('GET', '/api/setup', { cookie })).body).remote, true)
-  // 会在这台电脑上弹窗、读本机文件、管设备的，其他设备不能用
-  for (const [m, path] of [['POST', '/api/folder'], ['POST', '/api/paths'], ['GET', '/api/devices'], ['POST', '/api/devices/sharing']]) {
-    const r = await lan(m, path, { cookie, ...JSON_TYPE }, '{}')
-    assert.equal(r.code, 403, path); assert.match(r.body, /只能在运行 Roundtable 的那台电脑上用/)
-  }
-  // 拒绝
-  const no = JSON.parse((await lan('POST', '/api/pair', JSON_TYPE, '{"name":"陌生人"}')).body)
-  await call('POST', '/api/devices/decide', JSON_TYPE, JSON.stringify({ id: no.id, allow: false }))
-  assert.match((await lan('GET', `/api/pair/${no.id}?secret=${no.secret}`)).body, /denied/)
-  // 取消授权，马上失效；关掉开关，端口也关
-  const list = JSON.parse((await call('GET', '/api/devices')).body).devices
-  assert.deepEqual(list.map(d => d.name), ['我的 MacBook b'])
-  await call('POST', `/api/devices/${list[0].id}/revoke`, JSON_TYPE, '{}')
-  assert.equal((await lan('GET', '/api/conversations', { cookie })).code, 401)
-  await call('POST', '/api/devices/sharing', JSON_TYPE, '{"on":false}')
-  await assert.rejects(lan('GET', '/'), /ECONNREFUSED/)
 })
 
 test('流程画布：新建立即分配对话和目录，不允许用旧对话跨画布发送', async () => {

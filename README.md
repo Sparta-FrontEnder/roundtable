@@ -16,7 +16,7 @@ Roundtable has been tested on macOS. You need Node.js 20 or later and a signed-i
 
 1. Install [Node.js](https://nodejs.org/). For Claude, install [Claude Code](https://code.claude.com/docs/en/setup) and run `claude auth login`. For GPT, sign in with ChatGPT using [Codex](https://developers.openai.com/codex/cli) or the CLI bundled with the ChatGPT desktop app.
 2. [Download the ZIP](https://github.com/Sparta-FrontEnder/roundtable/archive/refs/heads/main.zip) and unzip it. Double-click `start.command` or run `npm start` in the project folder. No `npm install` step is needed.
-3. Open [localhost:4317](http://localhost:4317). Check the assistant indicators in the sidebar. Use the menu in the upper right to switch between **English** and **简体中文**. The browser remembers your choice.
+3. Open [localhost:4317](http://localhost:4317). Check the assistant indicators in the sidebar. Use **中文 / EN** in the upper right to switch languages. The browser remembers your choice.
 
 Close the Terminal window that started the server to stop it. Double-click `start.command` to launch it again.
 
@@ -39,7 +39,7 @@ Open the local page and verify which assistants are available.
 
 Choose **Direct**, select GPT or Claude, then choose the reasoning level next to its name. For a short question, start with **Medium**. Here, GPT suggests three phone shots for a rainy evening.
 
-![Direct mode showing a three-shot guide, GPT reasoning level, file permissions and connected tools](docs/screenshots/direct.png)
+![Direct mode showing a three-shot guide from GPT, with the assistant and reasoning level below the question box](docs/screenshots/direct.png)
 
 ### Ask several assistants
 
@@ -67,16 +67,18 @@ Once there is a conclusion, click **Send to a workflow** under the summary. The 
 
 ## Workflows
 
-Open **Workflows** and choose **New workflow** to start from scratch. Drag an assistant onto the canvas, describe the task, then connect its right-hand dot to the next task. Each task receives the results of the tasks feeding into it.
+Open **Workflows** and choose **New workflow** to start from scratch. Drag an assistant onto the canvas, choose **Add task** in its box and describe the work. **Each box is one assistant in one chat.** Its tasks form a queue and run from top to bottom, so it remembers what it did earlier. To use a result from another assistant, drag a line from the dot on the right of that task.
 
 ![Mockup to Figma workflow with two connected tasks, approval controls and a shared brief](docs/screenshots/workflow.png)
 
 The bundled **Mockup to Figma** example asks GPT to make a mockup, pauses for approval, then hands it to Claude to build an editable file. The second step requires Figma MCP configured in Claude Code. The screenshot shows the setup before the workflow runs.
 
 - Each workflow has its own canvas, chat and project folder under `projects/`. Select a workflow in the sidebar to see its runs. **New run** keeps the task layout and starts a separate chat and folder. Starting another round in the same run keeps its chat and folder. Before the first message you can choose an existing folder that is separate from other workflows. Generated images also get a copy in the project folder. Older runs and their original files remain in place.
-- Under **When done** on each card, pick how the task is checked: **Reviewer checks it** (the reviewer checks it and moves on if it passes), **Wait for me** (it stops so you can review or ask for a redo before the next step), or **No check** (it moves straight on).
+- Drag tasks to reorder them or move them to another assistant. If a task is waiting for someone else, later tasks that do not depend on it run first. During a run, open **View result** and type below to add another task for that assistant.
+- To run two things at once, or to have work checked by someone who did not do it, drag the same assistant onto the canvas again. That opens a separate chat. The reviewer reuses existing chats by default and says why when it opens another.
+- Expand a task. Under **When done**, pick how the task is checked: **Reviewer checks it** (the reviewer checks it and moves on if it passes), **Wait for me** (it stops so you can review or ask for a redo before the next step), or **No check** (it moves straight on).
 - Add a **Reviewer** to refine the brief and check each result. The reviewer can request up to two automatic revisions per task.
-- With a reviewer, the canvas can start empty: describe the job in the side panel and the reviewer lays out and connects the task cards.
+- With a reviewer, the canvas can start empty: describe the job in the side panel and the reviewer fills each assistant's queue and connects the tasks.
 - While refining the brief, the reviewer can also rework the flow: it can add missing tasks and rewrite each task's instructions. It connects the cards and sets how each task is checked. As soon as it finishes, the new flow appears on the canvas (nothing runs yet), with a list of what changed. Click **Undo reviewer's changes** if you don't like it, or keep editing the canvas. Starting uses whatever is on the canvas. Next to the reviewer, pick **Ask before changing the flow** (default, waits for you to start), **Auto-approve** (starts right away unless it has questions), or **Wait for me after each task** (pauses after every check).
 - With a reviewer, the box at the bottom of the side panel adapts. While the reviewer waits for your answer, what you type goes to the reviewer. After a run, or while a task waits for you, describe what is wrong: the reviewer works out which task caused it and redoes only that task and the ones after it. Tasks you confirmed stay as they are. If you change what a task should produce (for example, three separate character images instead of a full-page mockup), the reviewer replaces that card's instructions with the new task. The canvas always shows the latest task, and checks use it. Earlier versions keep the task they were made for. Small fixes leave the instructions unchanged. To run everything again, click **Start over**.
 - Move, resize or collapse the side panel. Use **View result** to inspect an individual task. Custom workflows are saved under `data/flows/`.
@@ -108,11 +110,18 @@ A question card can appear during a direct chat, a discussion, a follow-up or a 
 
 Roundtable launches the official CLIs with your accounts and uses your quota. It does not collect your login tokens or share subscriptions. GPT requires ChatGPT sign-in. If needed, run `codex login`, select ChatGPT and refresh. Roundtable prefers the desktop CLI. Set `ROUNDTABLE_CODEX_BIN` to select a different executable. Without selected MCP tools, GPT runs with the user config disabled.
 
-**Your other devices.** Open **Other devices** at the bottom of the sidebar and turn on **Allow devices on the same Wi-Fi**. On your phone or another computer, open the address shown there, for example `http://your-mac.local:4318`. Name the device and choose **Request access**. This computer then shows the request with a four-digit code. Click **Allow** if the codes match. That device can then open Roundtable directly until you choose **Remove**. The AI still runs on this computer with its accounts and quota, so keep it awake. Choosing folders, opening Finder and managing devices only work on this computer. Sharing is off by default. Only authorize your own devices, and turn it off on shared networks. The port defaults to the web port plus 1 and can be changed with `ROUNDTABLE_SHARE_PORT`.
-
 Never expose the server to the internet or share it with other people. Conversations, images and uploaded copies are stored under `data/`. Selected assistants receive the prompt and relevant attachment contents. Hover over a conversation and click **×** to permanently delete the chat and its associated local copies. Back up `data/` before replacing the application files during an update. Stop the old instance and launch the new version with the same data folder.
 
 Review [Claude Code legal and compliance information](https://code.claude.com/docs/en/legal-and-compliance) and [OpenAI’s terms](https://openai.com/policies/terms-of-use/) before using a subscription through a third-party interface. Check the terms for your account and intended use. Roundtable is independent of Anthropic and OpenAI. Product names belong to their respective owners.
+
+### Voice input
+
+Once the two items below are installed, a **Voice** button appears next to **Attach**. Click it to start and again to stop. The text goes into the box and is never sent automatically. Transcription happens on your Mac, and the recording is deleted right away. The limit is 5 minutes per recording.
+
+1. Run `brew install whisper-cpp ffmpeg`.
+2. Download a [whisper.cpp model](https://huggingface.co/ggerganov/whisper.cpp/tree/main) into Roundtable's `models/` folder. `ggml-medium.bin` (about 1.5 GB) works well for Chinese and English. If you already have a model, set `ROUNDTABLE_WHISPER_MODEL` to its full path.
+
+Reload the page afterwards. The browser asks for microphone access the first time. On a phone, use the keyboard's dictation instead.
 
 ## Installation guide for AI assistants
 
@@ -163,4 +172,4 @@ Roundtable is an early release (0.1.0), previously called Dual AI Council. See t
 
 The [Roundtable Personal Use License](LICENSE) permits private modifications and free redistribution for personal use with the license and required notices included. The source is available under a noncommercial license.
 
-The app serves [GSAP](https://gsap.com), [Phosphor Icons](https://phosphoricons.com) and [Geist](https://vercel.com/font) from `public/`. The roundtable artwork was AI-generated. See [third-party licenses](THIRD-PARTY-LICENSES.md).
+The app serves [GSAP](https://gsap.com), [Phosphor Icons](https://phosphoricons.com), [Noto Sans SC](https://github.com/notofonts/noto-cjk) and [Roboto Mono](https://github.com/googlefonts/robotomono) from `public/`. The roundtable artwork was AI-generated. See [third-party licenses](THIRD-PARTY-LICENSES.md).

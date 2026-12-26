@@ -39,13 +39,19 @@ if (talk && asked) for (const [tool_name, input] of !args.includes('--chrome') ?
 const base = { modelUsage: { m: { outputTokens: 5, contextWindow: 200000 } }, type: 'result', subtype: 'success', is_error: false, session_id: args.includes('--resume') ? at('--resume') : 'claude-session', permission_denials: prompt.includes('DENY') ? [{ tool_name: 'Bash' }] : [] }
 // 监工改流程：ADDSTEP 在最后加一个「做成网页」，BADPLAN 给一个用不了的 AI
 const plan = () => {
-  const old = [...prompt.matchAll(/^- \[([\p{L}\w-]+)\]「([^」]*)」由 (\S+) 做/gmu)].map(m => ({ id: m[1], title: m[2] }))
+  const old = [...prompt.matchAll(/^- \[([\p{L}\w-]+)\]「([^」]*)」由 (.+?) 做/gmu)].map(m => ({ id: m[1], title: m[2] }))
+  const ais = [...prompt.matchAll(/^- \[([\p{L}\w-]+)\] .+?（(\w+)）.*队列：(.*)$/gmu)].map(m => ({ id: m[1], provider: m[2], split: '', why: '', has: m[3] }))
+  const doer = o => ais.find(a => a.has.includes(`「${o.title}」`)).id
   const empty = prompt.includes('流水线现在还是空的')
-  if (!empty && (!/ADDSTEP|BADPLAN/.test(prompt) || !old.length)) return { change: false, why: '', steps: [] }
-  const step = (id, title, after, text) => ({ id, title, provider: 'claude', after, prompt: text, image: false, write: false, check: id === 'web' && prompt.includes('ASKME') ? 'me' : id === 'web' && prompt.includes('NOCHECK') ? 'none' : 'auto', browser: false, mcpServers: [] })
-  if (empty) return prompt.includes('NOPLAN') ? { change: false, why: '', steps: [] } : { change: true, why: '按需求排好了', steps: [step('draw', '画效果图', [], '画首页效果图'), step('web', '做成网页', ['draw'], '把效果图做成网页')] }
-  return { change: true, why: '需求里还要做网页', steps: [...old.map((o, i) => step(o.id, o.title, i ? [old[i - 1].id] : [], `${o.title}，写得更清楚`)),
-    { ...step('web', '做成网页', [old.at(-1).id], '把前面的结果做成网页'), provider: prompt.includes('BADPLAN') ? 'nobody' : 'claude' }] }
+  if (!empty && (!/ADDSTEP|BADPLAN/.test(prompt) || !old.length)) return { change: false, why: '', agents: [], steps: [] }
+  // MOREAI：没说原因就想再开一个 Claude；REVIEWER：为了审查另开一个
+  const second = prompt.includes('MOREAI') ? { id: 'extra', provider: 'claude', split: '', why: '' } : prompt.includes('REVIEWER') ? { id: 'extra', provider: 'claude', split: 'review', why: '检查的人不能是做的人' } : null
+  const agents = [...ais.map(({ has, ...a }) => a), ...(prompt.includes('BADPLAN') ? [{ id: 'bad', provider: 'nobody', split: '', why: '' }] : second ? [second] : [])]
+  if (empty) agents.push({ id: 'one', provider: 'claude', split: '', why: '' })
+  const step = (id, title, after, text, agent = agents.at(-1).id) => ({ id, title, agent, after, prompt: text, image: false, write: false, check: id === 'web' && prompt.includes('ASKME') ? 'me' : id === 'web' && prompt.includes('NOCHECK') ? 'none' : 'auto', browser: false, mcpServers: [] })
+  if (empty) return prompt.includes('NOPLAN') ? { change: false, why: '', agents: [], steps: [] } : { change: true, why: '按需求排好了', agents, steps: [step('draw', '画效果图', [], '画首页效果图'), step('web', '做成网页', ['draw'], '把效果图做成网页')] }
+  return { change: true, why: '需求里还要做网页', agents, steps: [...old.map((o, i) => step(o.id, o.title, i ? [old[i - 1].id] : [], `${o.title}，写得更清楚`, doer(o))),
+    step('web', '做成网页', [old.at(-1).id], '把前面的结果做成网页')] }
 }
 if (args.includes('--json-schema')) {
   const keys = JSON.parse(at('--json-schema')).required

@@ -6,7 +6,8 @@
 |---|---|---|
 | `public/gsap.js` | [GSAP](https://gsap.com) 3.15.1，Copyright 2026 GreenSock | [GSAP 标准许可](https://gsap.com/standard-license)，免费但不是开源许可，请看原文 |
 | `public/icons.css` 里的图标 | [Phosphor Icons](https://phosphoricons.com) 2.1.1 | MIT，全文见下 |
-| `public/geist.woff2` | [Geist](https://github.com/vercel/geist-font) | SIL Open Font License 1.1，全文见下 |
+| `public/noto-sans-sc-400.woff2`、`public/noto-sans-sc-700.woff2` | [Noto Sans SC](https://github.com/notofonts/noto-cjk)，只保留了常用字 | SIL Open Font License 1.1，全文见下 |
+| `public/roboto-mono.woff2` | [Roboto Mono](https://github.com/googlefonts/robotomono) | SIL Open Font License 1.1，全文见下 |
 
 ## Phosphor Icons
 
@@ -35,10 +36,11 @@ SOFTWARE.
 
 ```
 
-## Geist
+## Noto Sans SC, Roboto Mono
 
 ```text
-Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font) Geist-Italic[wght].ttf: Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
+Noto Sans SC: (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+Roboto Mono: Copyright 2015 The Roboto Mono Project Authors (https://github.com/googlefonts/robotomono)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

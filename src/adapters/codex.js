@@ -356,7 +356,7 @@ export default {
     }
 
     const prompt = req.image
-      ? `$imagegen 用内置 image_gen 工具只生成一张图${req.sessionId ? '，在上一张图的基础上改' : ''}。不要用 CLI 备用方案，不要运行 shell 命令。画完只用一句话说明画面，不要汇报过程。\n\n${req.prompt}`
+      ? `$imagegen 用内置 image_gen 工具只生成一张图${req.revise ? '，在上一张图的基础上改' : ''}。不要用 CLI 备用方案，不要运行 shell 命令。画完只用一句话说明画面，不要汇报过程。\n\n${req.prompt}`
       : req.prompt + (req.narrate ? '\n\n（给出正式回答之前，先在 commentary 里分 2 到 4 次发进度说明，每次一两句话，告诉用户你正在权衡什么、倾向怎么变化。正式回答要完整独立，不要提到这些进度说明。）' : '')
     // 仅恢复之前由 Roundtable 自动归档的子任务。若用户已经恢复，直接续聊。
     if (req.sessionId && req.recent?.background.includes(req.sessionId)) {

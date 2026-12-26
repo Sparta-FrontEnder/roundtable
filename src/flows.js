@@ -1,4 +1,6 @@
-// 流水线 = 任务方块（nodes）+ 连线（edges）。
+// 流水线 = AI（agents）+ 任务（nodes）+ 连线（edges）。
+// 一个 AI 是一个对话、一条队列：任务的 agent 说明归谁做，nodes 里的先后就是队列里的先后。
+// 连线表示「要等它做完」，和谁在哪条队列无关。
 // pipelines/ 里是自带的；用户画的存在 data/flows/，同名时用用户的。
 import { randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -20,11 +22,15 @@ const tuneOf = (provider, t) => {
 
 // 只留认识的字段。允许没填完，画到一半也能存
 export function normalize(f) {
-  const nodes = (Array.isArray(f?.nodes) ? f.nodes : []).filter(n => okId(n?.id)).slice(0, 60).map(n => ({
+  let raw = (Array.isArray(f?.nodes) ? f.nodes : []).filter(n => okId(n?.id)).slice(0, 60)
+  // 以前是一个任务一个方块、一个对话，先后看位置。打开时归到各家 AI 名下，用户改了才按新样子保存
+  if (!Array.isArray(f?.agents)) raw = byPlace(raw, f?.edges)
+  const agents = agentsOf(f, raw)
+  const nodes = raw.map((n, i) => ({
     id: n.id, title: str(n.title, 60), prompt: str(n.prompt, 20_000),
-    provider: Object.hasOwn(adapters, n.provider ?? '') ? n.provider : null,
-    x: num(n.x), y: num(n.y), image: Boolean(n.image), ...checkFields(n), write: Boolean(n.write), browser: Boolean(n.browser),
-    ...tuneOf(n.provider, n),
+    // 谁来做、什么模型都跟着 AI 走，这里记一份方便用
+    agent: agents.of[i].id, provider: agents.of[i].provider, ...tuneOf(agents.of[i].provider, agents.of[i]),
+    image: Boolean(n.image), ...checkFields(n), write: Boolean(n.write), browser: Boolean(n.browser),
     mcpServers: (Array.isArray(n.mcpServers) ? n.mcpServers : []).filter(s => typeof s === 'string' && /^[\w-]+$/.test(s)),
   }))
   const ids = new Set(nodes.map(n => n.id))
@@ -36,7 +42,39 @@ export function normalize(f) {
   return { name: str(f?.name, 60) || '未命名流程', placeholder: str(f?.placeholder, 200),
     supervisor: Object.hasOwn(adapters, f?.supervisor ?? '') ? f.supervisor : null, supervisorTune: tuneOf(f?.supervisor, f?.supervisorTune),
     // 监工的权限：ask 改流程先问用户 | auto 改完直接开始 | step 每个任务检查完都等用户
-    approval: APPROVALS.includes(f?.approval) ? f.approval : 'ask', nodes, edges }
+    approval: APPROVALS.includes(f?.approval) ? f.approval : 'ask', agents: agents.list, nodes, edges }
+}
+
+// 另开一个对话的原因。同一家默认只开一个
+export const SPLITS = ['unrelated', 'parallel', 'review', 'too_long']
+function agentsOf(f, raw) {
+  const list = [], ids = new Set()
+  const add = a => {
+    const provider = Object.hasOwn(adapters, a.provider ?? '') ? a.provider : null
+    const made = { id: a.id, provider, ...tuneOf(provider, a), x: num(a.x), y: num(a.y), ...(SPLITS.includes(a.split) && { split: a.split }), ...(str(a.why, 200) && { why: str(a.why, 200) }) }
+    ids.add(made.id); list.push(made)
+    return made
+  }
+  for (const a of (Array.isArray(f?.agents) ? f.agents : []).slice(0, 30)) if (okId(a?.id) && !ids.has(a.id)) add(a)
+  const free = base => { let id = base.slice(0, 60); for (let i = 2; ids.has(id); i++) id = `${base.slice(0, 56)}-${i}`; return id }
+  const of = raw.map(n => {
+    const mine = list.find(a => a.id === n.agent)
+    if (mine) return mine
+    // 没说归谁：同一家、同模型、同强度的放进同一条队列；还没定 AI 的各自一个
+    const want = tuneOf(n.provider, n)
+    return (n.provider && list.find(a => a.provider === n.provider && a.model === want.model && a.effort === want.effort)) || add({ ...n, id: free(`ai-${n.id}`), split: undefined, why: undefined })
+  })
+  return { list, of }
+}
+function byPlace(raw, edges) {
+  const ids = new Set(raw.map(n => n.id)), left = raw.map((n, i) => [n, i]).sort(([a, i], [b, j]) => num(a.x) - num(b.x) || num(a.y) - num(b.y) || i - j).map(([n]) => n)
+  const g = { nodes: left, edges: (Array.isArray(edges) ? edges : []).filter(e => ids.has(e?.from) && ids.has(e?.to) && e.from !== e.to) }
+  return sortNodes(g) ?? raw
+}
+// 同一家有几个对话时编号：Claude、Claude 2
+export function agentName(agents, id) {
+  const a = agents.find(x => x.id === id), same = agents.filter(x => x.provider === a?.provider), name = adapters[a?.provider]?.name ?? '没有 AI'
+  return same.indexOf(a) > 0 ? `${name} ${same.indexOf(a) + 1}` : name
 }
 
 export const APPROVALS = ['ask', 'auto', 'step']
@@ -55,9 +93,9 @@ export function descendantsOf(g, id) {
   return out
 }
 
-// 按先后排好；有环就返回 null
+// 按先后排好，没有先后关系的按队列里的顺序；有环就返回 null
 export function sortNodes(g) {
-  const left = [...g.nodes].sort((a, b) => a.x - b.x || a.y - b.y), out = [], done = new Set()
+  const left = [...g.nodes], out = [], done = new Set()
   while (left.length) {
     const i = left.findIndex(n => parentsOf(g, n.id).every(p => done.has(p)))
     if (i < 0) return null

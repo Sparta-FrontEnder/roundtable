@@ -4,6 +4,7 @@ import { dragChip } from './drag.js'
 import { createEditor } from './editor.js'
 import { esc, markdown as toHtml } from './markdown.js'
 import * as motion from './motion.js'
+import { createVoice } from './voice.js'
 
 // 代码块右上角带一个复制按钮。块里的内容已经转义，不会误配到这两个标签
 const markdown = src => toHtml(src)
@@ -17,16 +18,25 @@ for (const el of document.querySelectorAll('#new, #flows, #title, #send, .modes 
 }
 for (const el of document.querySelectorAll('[aria-label]')) el.setAttribute('aria-label', tr(el.getAttribute('aria-label')))
 const language = $('#language')
-language.value = english ? 'en' : 'zh'
-language.onchange = () => attempt(async () => {
-  const next = language.value
-  language.value = english ? 'en' : 'zh'
+for (const b of language.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.lang === (english ? 'en' : 'zh')))
+language.onclick = e => attempt(async () => {
+  const next = e.target.closest('[data-lang]')?.dataset.lang
+  if (!next || next === (english ? 'en' : 'zh')) return
   const draft = [...document.querySelectorAll('[data-attach], [data-k][type=text], textarea[data-k], #cwd')].some(el => el.value && el.value !== el.defaultValue) || document.querySelector('[data-tray]')
-  if (draft && !confirm(tr('切换语言会刷新页面，未发送的内容会丢失。继续吗？'))) return
+  if (draft && !await sure(tr('切换语言会刷新页面，未发送的内容会丢失。继续吗？'), '', tr('继续'))) return
   if (editor.flowId) await editor.close()
   localStorage.setItem('roundtable.language', next)
   location.reload()
 })
+
+// 做不能撤回的事之前先问一下。danger 的确认按钮是红色
+function sure(title, text, yes, danger = false) {
+  const box = $('#confirm')
+  box.innerHTML = `<form method="dialog"><h2 id="confirm-title">${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}<div class="row"><button value="yes" class="${danger ? 'danger' : 'primary'}">${esc(yes)}</button><button value="no" autofocus>${tr('取消')}</button></div></form>`
+  box.returnValue = ''
+  box.showModal()
+  return new Promise(done => box.addEventListener('close', () => done(box.returnValue === 'yes'), { once: true }))
+}
 
 const turnsEl = $('#turns'), scroll = $('#scroll'), textEl = $('#text')
 const prefs = { mode: 'council', min: 2, max: 5, brief: true, mcp: {}, tune: {}, ...JSON.parse(localStorage.getItem('roundtable') || '{}') }
@@ -35,15 +45,12 @@ if (prefs.effort) { prefs.tune.codex ??= { effort: prefs.effort }; delete prefs.
 const savePrefs = () => localStorage.setItem('roundtable', JSON.stringify(prefs))
 
 let setup = { providers: [], flows: [] }, loaded = false
-// 从同一个 Wi-Fi 下的其他设备打开的：选文件夹、开访达、管设备这些只能在那台电脑上做
-const remote = !['localhost', '127.0.0.1'].includes(location.hostname)
 let ready = null // 查完本机有哪些 AI 之后才完成
 let conv = null, source = null, conversations = []
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
   const data = await res.json()
-  if (res.status === 401 && data.pair) location.reload() // 授权被取消了，回到授权页
   if (!res.ok) throw new Error(statusText(data.error) || tr('出错了'))
   if (path === '/api/setup') data.flows = localizeFlows(data.flows)
   if (path === '/api/flows' && !body) return localizeFlows(data)
@@ -53,6 +60,7 @@ const notice = msg => { for (const n of document.querySelectorAll('.notice')) n.
 const attempt = async fn => { try { notice(''); return await fn() } catch (err) { notice(err instanceof TypeError ? tr('连不上 Roundtable，请看看终端里它是否还在运行') : err.message) } }
 
 const attach = createAttach({ api, notice, onChange(key) { if (key === 'main') $('#tray').innerHTML = attach.tray(key); else if (key.startsWith('run:')) { if (key === editor.runKey) editor.drawTray() } else render() } })
+const voice = createVoice({ notice })
 $('#pick').innerHTML = attach.button('main')
 // 小输入框：托盘、附件按钮
 const withFiles = (key, row) => `<div data-drop="${key}">${attach.tray(key)}<div class="row">${row(attach.button(key))}</div></div>`
@@ -64,6 +72,8 @@ const busy = () => conv?.turns.at(-1)?.status === 'running' || Boolean(conv?.tur
 
 // ---------- 渲染一条消息 ----------
 
+// 固定的两个人物：主持人是戴眼镜的，监工是猫
+const face = who => `<i class="face ${who}"></i>`
 const dot = id => `<i class="dot ${esc(id)}"></i>`
 const clock = ms => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? `${s} ${tr('秒')}` : `${Math.floor(s / 60)} ${tr('分')} ${s % 60} ${tr('秒')}` }
 function status(s) {
@@ -106,7 +116,7 @@ function renderTrace(s) {
 // 占了多少窗口，到 85% 会自动压缩
 const meter = s => s.usage ? `<span class="meter" title="${tr('这家 AI 的对话已用')} ${Math.round(s.usage.used / 1000)}${tr('k，共')} ${Math.round(s.usage.window / 1000)}${tr('k。到 85% 会自动压缩，然后接着做')}">${tr('对话已用')} ${Math.max(1, Math.round(s.usage.used / s.usage.window * 100))}%</span>` : ''
 const bodyOf = (s, asks = true) => `${asks ? renderAsks(s) : ''}${renderTrace(s)}${pics(s.files)}${s.text && ['done', 'waiting'].includes(s.status) ? `<div class="md">${markdown(s.text)}</div>` : ''}${notes(s)}`
-const who = (s, extra = '', name) => `<div class="who ${s.status}">${dot(s.provider)}<b>${esc(name ?? provider(s.provider).name)}</b>${s.effort ? `<span>${esc(tuneLabel(s.provider, s))}</span>` : ''}${extra}${status(s)}${meter(s)}</div>`
+const who = (s, extra = '', name, before = '') => `<div class="who ${s.status}">${before}${dot(s.provider)}<b>${esc(name ?? provider(s.provider).name)}</b>${s.effort ? `<span>${esc(tuneLabel(s.provider, s))}</span>` : ''}${extra}${status(s)}${meter(s)}</div>`
 const retry = t => ['error', 'cancelled'].includes(t.status) ? `<div class="row"><button type="button" data-act="retry">${tr('重试')}</button></div>` : ''
 
 // 字母换回名字
@@ -160,15 +170,21 @@ const PLAN_TAGS = { new: '新增', changed: '改过', same: '没变' }
 function renderPlan(t, plan, fresh) {
   const check = n => ({ me: tr('等我确认'), none: tr('不用确认') })[n.check ?? (n.confirm ? 'me' : '')]
   const flags = n => [n.image && tr('出图'), n.write && tr('改项目文件'), check(n), n.browser && 'Chrome', n.mcpServers?.length && n.mcpServers.join(english ? ', ' : '、')].filter(Boolean)
-  const items = plan.steps.map(s => {
+  const agents = plan.agents ?? [], numbered = a => { const same = plan.flow.agents.filter(x => x.provider === a.provider), i = same.findIndex(x => x.id === a.id); return provider(a.provider).name + (i > 0 ? ` ${i + 1}` : '') }
+  const item = s => {
     const n = plan.flow.nodes.find(x => x.id === s.id) ?? {}
-    const meta = [provider(s.provider).name, s.after.length ? `${tr('等')}「${s.after.map(esc).join('」「')}」` : tr('最先开始'), ...flags(n).map(esc)].join(' · ')
+    const meta = [!agents.length && provider(s.provider).name, s.after.length ? `${tr('等')}「${s.after.map(esc).join('」「')}」` : tr('最先开始'), ...flags(n).map(esc)].filter(Boolean).join(' · ')
     return `<li class="is-${s.change}"><details data-k="${t.id}-plan-${esc(s.id)}"><summary><span class="tag">${tr(PLAN_TAGS[s.change])}</span><b>${esc(s.title)}</b><span class="meta">${meta}</span></summary><div class="md">${markdown(s.prompt)}</div></details></li>`
+  }
+  // 一个 AI 一组，组里从上往下就是它的队列。以前的记录没分组
+  const items = !agents.length ? `<ol>${plan.steps.map(item).join('')}</ol>` : agents.map(a => {
+    const mine = plan.steps.filter(s => s.agent === a.id)
+    return `<div class="crew">${dot(a.provider)}<b>${esc(numbered(a))}</b><span>${a.why ? `${tr('另开对话：')}${esc(a.why)}` : english ? `${mine.length} task${mine.length === 1 ? '' : 's'}` : `${mine.length} 个任务`}</span></div><ol>${mine.map(item).join('')}</ol>`
   }).join('')
   const removed = plan.removed.length ? `<p class="hint">${tr('去掉的任务：')}${plan.removed.map(esc).join(english ? ', ' : '、')}</p>` : ''
   // 旧数据：没有 base 的是以前「先问再换」的建议
   const title = plan.off ? tr('监工建议过的流程（已撤回）') : plan.applied || plan.base ? (fresh ? tr('监工已经把流程排到画布上了') : tr('已按监工的安排改了流程')) : tr('监工建议过的流程（没有采用）')
-  return `<div class="plan"><b>${title}</b>${plan.why ? `<p>${esc(plan.why)}</p>` : ''}<ol>${items}</ol>${removed}${fresh && !plan.off ? `<p class="hint">${tr('画布上已经换好了，你可以接着在画布上改。点开始时按画布上的样子来。')}</p>` : ''}${plan.saveError ? `<p class="notice">${tr('画布没能更新：')}${esc(plan.saveError)}</p>` : ''}</div>`
+  return `<div class="plan"><b>${title}</b>${plan.why ? `<p>${esc(plan.why)}</p>` : ''}${items}${removed}${fresh && !plan.off ? `<p class="hint">${tr('画布上已经换好了，你可以接着在画布上改。点开始时按画布上的样子来。')}</p>` : ''}${plan.saveError ? `<p class="notice">${tr('画布没能更新：')}${esc(plan.saveError)}</p>` : ''}</div>`
 }
 
 // 每家一个聊天框：先是各轮发言，讨论完可以接着单独问它
@@ -198,8 +214,8 @@ function renderCouncil(t) {
   const briefing = t.phase === 'brief', rounds = t.rounds ?? [], last = rounds.at(-1), done = t.merge.result
   const err = t.error && t.status !== 'cancelled' && !(briefing && t.brief.error) ? `<p class="error">${esc(statusText(t.error))}</p>` : ''
   const again = isLast(t) ? retry(t) : ''
-  const role = `<span class="role">${tr('主持人')}</span>`
-  if (briefing) return `<section class="host">${who({ ...t.brief, provider: t.chair, status: t.status }, role)}${renderTrace(t.brief)}${renderBrief(t)}${err}${again}</section>`
+  const role = `<span class="role">${tr('主持人')}</span>`, me = face('host')
+  if (briefing) return `<section class="host">${who({ ...t.brief, provider: t.chair, status: t.status }, role, undefined, me)}${renderTrace(t.brief)}${renderBrief(t)}${err}${again}</section>`
 
   const host = t.merge.status !== 'pending' ? { ...t.merge, progress: tr('正在总结') }
     : { provider: t.chair, status: t.status === 'running' ? 'running' : 'cancelled', startedAt: last?.check.startedAt ?? last?.answers[0].startedAt, progress: last?.check.status === 'running' ? `${tr('第')} ${rounds.length} ${tr('轮说完了，正在交换意见')}` : `${tr('正在听第')} ${rounds.length || 1} ${tr('轮（最少')} ${t.min} ${tr('轮，最多')} ${t.max} ${tr('轮）')}` }
@@ -213,7 +229,7 @@ function renderCouncil(t) {
   // 主持人边写总结边显示，不用干等
   const drafting = !done && t.merge.status === 'running' && t.merge.draft
   const draft = drafting ? `<div class="merge drafting"><section class="advice"><h3>${tr('最终建议')}</h3><div class="md summary">${markdown(named(t, t.merge.draft))}</div></section></div>` : ''
-  return `<section class="host ${done || drafting ? '' : 'small'}">${who(host, role)}${done ? renderMerge(t) : draft}${progress}${earlier}${brief}${err}${again}</section>
+  return `<section class="host ${done || drafting ? '' : 'small'}">${who(host, role, undefined, me)}${done ? renderMerge(t) : draft}${progress}${earlier}${brief}${err}${again}</section>
     ${done ? `<p class="hint panes-tip">${tr('点开一家，可以看它的全过程，也可以接着单独问它。')}</p>` : ''}<div class="panes">${t.members.map(m => renderPane(t, m)).join('')}</div>`
 }
 
@@ -254,7 +270,7 @@ function renderSupervisor(t) {
   const briefing = t.phase === 'brief'
   const slot = briefing ? t.brief : t.report ?? { status: t.status === 'running' ? 'running' : 'done', startedAt: t.steps.find(s => s.startedAt)?.startedAt, progress: tr('正在监工') }
   const log = t.steps.flatMap(s => [...(s.history ?? []), s].filter(h => h.review).map(h => `<li><b>${esc(s.title)}</b>　${h.review.pass ? tr('合格') : tr('没通过')}${english ? ' · ' : '：'}${esc(h.review.comment)}</li>`)).join('')
-  return `<section class="host">${who({ ...slot, provider: t.supervisor }, `<span class="role">${tr('监工')}</span>`)}${briefing ? renderBrief(t) + (isLast(t) ? retry(t) : '')
+  return `<section class="host">${who({ ...slot, provider: t.supervisor }, `<span class="role">${tr('监工')}</span>`, undefined, face('cat'))}${briefing ? renderBrief(t) + (isLast(t) ? retry(t) : '')
     : `${t.report ? bodyOf(t.report) : ''}${log ? `<ul class="log">${log}</ul>` : `<p class="hint">${tr('任务做完一个，就检查一个。')}</p>`}${renderFollowups(t)}${t.brief ? `<details data-k="${t.id}-brief"><summary>${tr('梳理后的需求')}</summary>${renderBrief(t)}</details>` : ''}`}</section>`
 }
 
@@ -284,7 +300,7 @@ function handoff(t) {
 }
 
 const isLast = t => t === conv.turns.at(-1)
-function renderStep(t, s) {
+function renderStep(t, s, lane = false) {
   const next = t.edges.filter(e => e.from === s.id).map(e => t.steps.find(x => x.id === e.to))
   const waits = s.status === 'pending' && t.edges.filter(e => e.to === s.id).map(e => t.steps.find(x => x.id === e.from)).filter(p => p.status !== 'done')
   const key = `${t.id}-${s.id}`
@@ -294,7 +310,14 @@ function renderStep(t, s) {
   if (isLast(t) && s.status === 'waiting') controls = form(`<button type="button" class="primary" data-act="approve">${next.length ? `${tr('可以，交给')} ${esc([...new Set(next.map(n => provider(n.provider).name))].join(english ? ' and ' : ' 和 '))}` : tr('可以，完成')}</button>`)
   if (isLast(t) && s.status === 'done') controls = `<details data-k="${key}-redo"><summary>${next.length ? tr('回头改这个任务（后面的会跟着重做）') : tr('再改一下')}</summary>${form('')}</details>`
   if (isLast(t) && t.supervisor && t.steps.length > 1 && t.status !== 'running' && s.status !== 'done') controls += `<button type="button" data-act="skipStep">${tr('跳过并移除')}</button>`
-  return `<div class="step ${s.status}" data-step="${esc(s.id)}"><div class="who ${s.status}">${dot(s.provider)}<b>${esc(s.title)}</b><span>${esc(provider(s.provider).name)}</span>${waits?.length ? `<span>${tr('等「')}${esc(waits.map(w => w.title).join(english ? '”, “' : '」「'))}${tr('」完成')}</span>` : status(s)}</div>${bodyOf(s)}${reviewNote(s.review)}${history}${controls}</div>`
+  return `<div class="step ${s.status}" data-step="${esc(s.id)}"><div class="who ${s.status}">${dot(s.provider)}<b>${esc(s.title)}</b>${lane ? '' : `<span>${esc(provider(s.provider).name)}</span>`}${waits?.length ? `<span>${tr('等「')}${esc(waits.map(w => w.title).join(english ? '”, “' : '」「'))}${tr('」完成')}</span>` : status(s)}</div>${bodyOf(s)}${reviewNote(s.review)}${history}${controls}</div>`
+}
+// 画布旁边看一个 AI 的整个对话：做过的、正在做的、排着的，按队列从上到下
+function renderLane(t, steps, later) {
+  const lane = t?.agents?.find(a => a.id === steps[0]?.def.agent), now = steps.find(s => s.status === 'running') ?? steps.findLast(s => s.usage)
+  const head = lane && now ? `<div class="who lane">${dot(lane.provider)}<b>${esc(provider(lane.provider).name)}</b>${now.effort ? `<span>${esc(tuneLabel(lane.provider, now))}</span>` : ''}${meter(now)}</div>` : ''
+  const rest = later.map(n => `<div class="step pending later"><div class="who"><b>${esc(n.title)}</b><span>${tr('下次运行时做')}</span></div></div>`).join('')
+  return `${head}${steps.map(s => renderStep(t, s, true)).join('')}${rest}` || `<p class="hint">${tr('这个 AI 还没有任务。在下面写一个，会排进它的队列。')}</p>`
 }
 function renderPipeline(t) {
   const link = setup.flows.some(f => f.id === t.flowId) ? `<p class="hint"><button type="button" data-flow="${esc(t.flowId)}">${tr('在画布上看「')}${esc(t.name)}${english ? '”' : '」'}</button></p>` : ''
@@ -431,23 +454,22 @@ function renderFolder() {
     const flow = editor.flowId ? 'flow' : 'chat'
     if (!el.querySelector('input') || el.dataset.mode !== flow) {
       el.dataset.mode = flow
-      el.innerHTML = `${remote ? '' : `<button type="button" data-folder="pick" title="${tr('选一个文件夹，也可以新建')}">${tr('选择文件夹')}</button>`}<input id="cwd" aria-label="${tr('项目文件夹')}" placeholder="${flow === 'flow' ? tr('不选就在 Roundtable/projects 里新建一个') : tr('项目文件夹的完整路径（可选）')}" value="${flow === 'flow' ? '' : esc(prefs.cwd ?? '')}">`
+      el.innerHTML = `<button type="button" data-folder="pick" title="${tr('选一个文件夹，也可以新建')}">${tr('选择文件夹')}</button><input id="cwd" aria-label="${tr('项目文件夹')}" placeholder="${flow === 'flow' ? tr('不选就在 Roundtable/projects 里新建一个') : tr('项目文件夹的完整路径（可选）')}" value="${flow === 'flow' ? '' : esc(prefs.cwd ?? '')}">`
     }
     return
   }
   el.dataset.mode = ''
   const label = conv.cwd.includes('/data/workspace') ? tr('没有指定项目文件夹') : `${tr('项目：')}${conv.cwd}`
-  if (el.firstChild?.dataset?.folder !== 'open') el.innerHTML = remote ? `<span data-folder="open" class="path"></span>` : `<button type="button" data-folder="open" title="${tr('在访达中打开')}"></button>`
+  if (el.firstChild?.dataset?.folder !== 'open') el.innerHTML = `<button type="button" data-folder="open" title="${tr('在访达中打开')}"></button>`
   if (el.firstChild.textContent !== label) el.firstChild.textContent = label
   el.firstChild.title = conv.cwd
-  const canChoose = !remote && editor.flowId && conv.flowId === editor.flowId && !conv.turns.length
+  const canChoose = editor.flowId && conv.flowId === editor.flowId && !conv.turns.length
   if (canChoose && !el.querySelector('[data-folder=change]')) el.insertAdjacentHTML('beforeend', `<button type="button" data-folder="change">${tr('选择文件夹')}</button>`)
   if (!canChoose) el.querySelector('[data-folder=change]')?.remove()
 }
 $('#folder').addEventListener('click', e => {
   const b = e.target.closest('[data-folder]')
   if (!b) return
-  if (remote) return
   if (b.dataset.folder === 'open') return attempt(() => api(`/api/conversations/${conv.id}/folder`, {}))
   attempt(async () => {
     b.disabled = true; b.textContent = tr('请在弹出的窗口里选')
@@ -600,8 +622,6 @@ function open(c, mount) {
     render()
     if (was !== conv.turns.at(-1)?.status) refreshList().catch(() => {})
   }
-  // 其他设备断线时看一下是不是被取消了授权，是的话回到授权页
-  if (remote) mine.onerror = () => { api('/api/setup').catch(() => {}) }
 }
 
 async function ensureConv() {
@@ -730,7 +750,8 @@ $('#list').addEventListener('click', e => {
   const del = e.target.closest('[data-del]')?.dataset.del
   if (del) {
     const c = conversations.find(c => c.id === del)
-    if (confirm(`${tr('删除「')}${c?.title}${english ? '”? ' : '」？'}${['running', 'pending'].includes(c?.status) ? tr('它还在进行，会先停下来。') : ''}${tr('聊天记录和里面生成的图片都会删掉，不能恢复。')}`)) attempt(async () => {
+    attempt(async () => {
+      if (!await sure(`${tr('删除「')}${c?.title}${english ? '”?' : '」？'}`, `${['running', 'pending'].includes(c?.status) ? tr('它还在进行，会先停下来。') : ''}${tr('聊天记录和里面生成的图片都会删掉，不能恢复。')}`, tr('删除'), true)) return
       await api(`/api/conversations/${del}/delete`, {})
       if (conv?.id === del) open(null)
       await refreshList()
@@ -751,13 +772,14 @@ const openById = id => open({ id, title: conversations.find(c => c.id === id)?.t
 const setHash = () => history.replaceState(null, '', editor.flowId ? `#flow/${editor.flowId}/${conv?.id ?? ''}` : `#${conv?.id ?? ''}`)
 const deps = () => editorDeps
 const editorDeps = {
-  api, attempt, notice, provider, status, renderStep, renderSupervisor, tuner, mcpPicker, mcpLabel, replace,
+  api, attempt, notice, sure, provider, status, renderLane, renderSupervisor, tuner, mcpPicker, mcpLabel, replace,
   getProviders: () => setup.providers.filter(usable),
   getFlows: () => setup.flows, openFlow: id => openFlow(id),
   thumbs: files => pics(files, true),
   getTurn: id => { const t = conv?.turns.find(x => x.id === pinned) ?? conv?.turns.at(-1); return t?.flowId === id ? t : null },
+  isLast: t => t === conv?.turns.at(-1),
   stop: () => api(`/api/conversations/${conv.id}/cancel`, {}),
-  attach, chips,
+  attach, chips, voice,
   async start(id, text, key) {
     const current = conv
     if (editor.flowId !== id || editor.runKey !== key) throw new Error(tr('请点「新的运行」开始独立对话'))
@@ -774,12 +796,12 @@ const editorDeps = {
     } catch (err) { files.put(); throw err }
     setHash()
   },
-  async reply(t, type, text, key) {
+  async reply(t, type, text, key, more = {}) {
     const current = conv
     if (current?.turns.at(-1)?.id !== t.id || editor.runKey !== key) throw new Error(tr('请点「新的运行」开始独立对话'))
     await attach.settle(key, text)
     const files = attach.take(key)
-    try { await api(`/api/conversations/${current.id}/turns/${t.id}`, { type, text, files: files.ids }) } catch (err) { files.put(); throw err }
+    try { await api(`/api/conversations/${current.id}/turns/${t.id}`, { ...more, type, text, files: files.ids }) } catch (err) { files.put(); throw err }
   },
   onChange(flow) {
     const i = setup.flows.findIndex(f => f.id === flow.id)
@@ -901,7 +923,7 @@ const act = (el, body) => attempt(async () => {
   if ((body.type === 'approve' && !body.step) || body.type === 'plan') await editor.flush().catch(() => {})
   return api(`/api/conversations/${conv.id}/turns/${turn}`, body)
 })
-$('main').addEventListener('click', e => {
+$('main').addEventListener('click', async e => {
   const b = e.target.closest('button')
   if (!b) return
   if (b.dataset.choice) { b.closest('.consent').querySelectorAll('button').forEach(x => { x.disabled = true }); return act(b, { type: 'answer', ask: b.dataset.ask, choice: b.dataset.choice }) }
@@ -915,7 +937,7 @@ $('main').addEventListener('click', e => {
     if (b.previousElementSibling.value.trim()) for (const r of b.closest('fieldset').querySelectorAll('input[type=radio]')) r.checked = false
     act(b, { type: 'decide', index: Number(b.dataset.own), choice: b.previousElementSibling.value })
   }
-  if (b.dataset.act === 'skipStep' && !confirm(tr('从画布移除这个任务，连接前后步骤并继续运行？'))) return
+  if (b.dataset.act === 'skipStep' && !await sure(tr('从画布移除这个任务，连接前后步骤并继续运行？'), '', tr('跳过并移除'))) return
   if (b.dataset.act === 'revise') sendRow(b, { type: 'revise', step: stepOf(b) }, 'feedback')
   else if (b.dataset.act === 'brief') sendRow(b, { type: 'brief' }, 'text')
   else if (b.dataset.act === 'more') {
@@ -950,20 +972,10 @@ $('main').addEventListener('keydown', e => {
   }
   e.target.closest('.row').querySelector('[data-own], [data-act=revise], [data-act=brief], [data-act=chat], [data-act=more]')?.click()
 })
-// 其他设备用 http 打开时，浏览器不给用剪贴板接口，退回老办法
-async function copyText(text) {
-  if (navigator.clipboard) return navigator.clipboard.writeText(text)
-  const box = document.createElement('textarea')
-  box.value = text; box.style.cssText = 'position:fixed;opacity:0'
-  document.body.append(box); box.select()
-  const ok = document.execCommand('copy')
-  box.remove()
-  if (!ok) throw new Error('copy')
-}
 document.addEventListener('click', async e => {
   const button = e.target.closest('[data-copy]')
   if (!button) return
-  try { await copyText(button.parentElement.querySelector('code').textContent) }
+  try { await navigator.clipboard.writeText(button.parentElement.querySelector('code').textContent) }
   catch { return notice(tr('没能复制，请手动选中文字复制')) }
   button.dataset.copied = ''
   clearTimeout(button._copied)
@@ -1000,50 +1012,6 @@ document.addEventListener('click', async e => {
     renderOptions(); editor.refresh()
   } catch (err) { drawTools(id, err.message) }
 })
-// ---------- 其他设备：同一个 Wi-Fi 下的手机、电脑，每台都要在这里点「允许」 ----------
-
-const devicesEl = $('#devices'), pairingEl = $('#pairing')
-let shared = null, sharingBusy = false
-const when = t => new Date(t).toLocaleString(english ? 'en' : 'zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-const askRow = p => `<li><span><b>${esc(p.name)}</b> ${tr('想用 Roundtable')}<span class="hint"> · ${tr('确认码')} <b class="code">${esc(p.code)}</b></span></span><span class="row"><button type="button" class="primary" data-pair="${esc(p.id)}" data-allow="1">${tr('允许')}</button><button type="button" data-pair="${esc(p.id)}">${tr('拒绝')}</button></span></li>`
-function drawDevices() {
-  const d = shared ?? { sharing: false, links: [], devices: [], pending: [] }
-  $('#devices-btn').dataset.count = d.pending.length || ''
-  pairingEl.hidden = !d.pending.length || devicesEl.open
-  pairingEl.innerHTML = d.pending.length ? `<ul>${d.pending.map(askRow).join('')}</ul><p class="hint">${tr('确认码要和那台设备上显示的一样。不认识的设备点拒绝。')}</p>` : ''
-  if (!devicesEl.open) return
-  devicesEl.innerHTML = `<form method="dialog"><h2 id="devices-title">${tr('其他设备')}</h2>
-    <p>${tr('让同一个 Wi-Fi 下你自己的手机、电脑也能用这里的 Roundtable。AI 还是在这台电脑上跑，用的是这台电脑登录的账号和额度。')}</p>
-    <label class="switch"><input type="checkbox" data-sharing ${d.sharing ? 'checked' : ''} ${sharingBusy ? 'disabled' : ''}><span>${tr('开放给同一个 Wi-Fi 下的设备')}</span></label>
-    ${d.sharing ? `<h3>${tr('在那台设备的浏览器里打开')}</h3>${d.links.length ? `<ul class="links">${d.links.map(l => `<li><code>${esc(l)}</code></li>`).join('')}</ul>` : `<p class="hint">${tr('这台电脑现在没有连上 Wi-Fi 或局域网')}</p>`}
-      <p class="hint">${tr('第一次打开会请求授权，在这里点「允许」就行。这台电脑要开着，Roundtable 也要在运行。')}</p>` : ''}
-    ${d.pending.length ? `<h3>${tr('等你授权')}</h3><ul class="asks">${d.pending.map(askRow).join('')}</ul>` : ''}
-    <h3>${tr('已授权的设备')}</h3>
-    ${d.devices.length ? `<ul class="known">${d.devices.map(x => `<li><span><b>${esc(x.name)}</b><span class="hint">${tr('授权于')} ${when(x.addedAt)} · ${tr('最近使用')} ${when(x.lastSeen)}</span></span><button type="button" data-revoke="${esc(x.id)}">${tr('取消授权')}</button></li>`).join('')}</ul>` : `<p class="hint">${tr('还没有')}</p>`}
-    <p class="hint">${tr('只授权你自己的设备。在公司、咖啡店这类公共 Wi-Fi 上，建议把开关关掉。')}</p>
-    <div class="row"><button>${tr('关闭')}</button></div></form>`
-}
-async function loadDevices() {
-  if (remote) return
-  const next = await api('/api/devices')
-  // 没变就不重画，免得打断正在点的东西
-  if (JSON.stringify(next) !== JSON.stringify(shared)) { shared = next; drawDevices() }
-}
-// 开着的时候隔两秒看一下有没有新设备在等
-setInterval(() => { if (!remote && (shared?.sharing || devicesEl.open) && !document.hidden) loadDevices().catch(() => {}) }, 2000)
-document.addEventListener('click', e => {
-  if (e.target.closest('#devices-btn')) { devicesEl.showModal(); drawDevices(); attempt(loadDevices) }
-  const pair = e.target.closest('[data-pair]'), revoke = e.target.closest('[data-revoke]')
-  if (pair) attempt(async () => { shared = await api('/api/devices/decide', { id: pair.dataset.pair, allow: Boolean(pair.dataset.allow) }); drawDevices() })
-  if (revoke && confirm(tr('取消授权后，这台设备要重新请求才能用。确定吗？'))) attempt(async () => { shared = await api(`/api/devices/${revoke.dataset.revoke}/revoke`, {}); drawDevices() })
-})
-devicesEl.addEventListener('change', e => {
-  if (!e.target.matches('[data-sharing]')) return
-  sharingBusy = true; drawDevices()
-  attempt(async () => { try { shared = await api('/api/devices/sharing', { on: e.target.checked }) } finally { sharingBusy = false; drawDevices() } })
-})
-devicesEl.addEventListener('close', drawDevices)
-
 // 后台重启过（一般是更新了），这个网页还是旧的：提示刷新一下
 let serverStart
 async function checkVersion() {
@@ -1070,11 +1038,10 @@ attempt(async () => {
   ready = Promise.all([api('/api/setup'), refreshList()]).then(([s]) => { setup = s; loaded = true; $('#restart').hidden = !s.stale || conversations.some(c => c.status === 'running') })
   await ready
   $('#providers').innerHTML = setup.providers.map(p => `<div title="${esc(p.version ?? '')}">${dot(`${p.id}${usable(p) ? '' : ' off'}`)} ${esc(p.name)}${usable(p) ? (p.subscription ? ` ${tr('· Codex 订阅')}` : '') : `${english ? ' · ' : '：'}${esc(statusText(p.hint) ?? tr('不可用'))}`}</div>`).join('')
+  voice.allow(setup.speech)
+  $('#pick').innerHTML = attach.button('main') + voice.button('main')
+  voice.draw()
   renderOptions(); motion.optionsReady()
-  if (!remote) {
-    $('#providers').insertAdjacentHTML('afterend', `<button type="button" id="devices-btn" class="devices-btn">${tr('其他设备')}</button>`)
-    if (setup.sharing) loadDevices().catch(() => {})
-  }
   const [, flowId, convId] = location.hash.match(/^#flow\/([^/]+)\/(.*)$/) ?? [null, null, location.hash.slice(1)]
   const saved = conversations.find(c => c.id === convId)
   if (flowId || saved?.flowId) await openFlow(flowId ? decodeURIComponent(flowId) : saved.flowId, { conversationId: convId })

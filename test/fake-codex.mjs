@@ -44,9 +44,10 @@ if (process.argv[2] === 'app-server') {
     say({ id: m.id, result: { turn: { id: 't1' } } })
     const prompt = p.input.find(i => i.type === 'text').text, images = p.input.filter(i => i.type === 'localImage').map(i => `--image=${i.path}`)
     const item = (type, extra) => ({ id: randomUUID(), type, ...extra })
-    const done = (status, error) => { say({ method: 'turn/completed', params: { threadId: thread, turn: { id: 't1', status, error } } }); process.exit() }
+    // 等写完再退出，不然忙的时候后半段会丢
+    const done = (status, error) => new Promise(() => { say({ method: 'turn/completed', params: { threadId: thread, turn: { id: 't1', status, error } } }); process.stdout.write('', () => process.exit()) })
     const schema = p.outputSchema?.required ?? []
-    const plan = { change: false, steps: [], why: '' }
+    const plan = { change: false, agents: [], steps: [], why: '' }
     const fixtures = {
       settled: { settled: true, focus: [], note: '' },
       consensus: { summary: '总结', consensus: [], supplements: [], disagreements: [] },
@@ -57,9 +58,9 @@ if (process.argv[2] === 'app-server') {
     const result = fixtures[schema.find(k => Object.hasOwn(fixtures, k))]
     if (result) {
       say({ method: 'item/completed', params: { item: item('agentMessage', { text: JSON.stringify(result) }) } })
-      done('completed')
+      await done('completed')
     }
-    if (prompt.includes('CODEX_FAIL')) done('failed', { message: '模型不可用' })
+    if (prompt.includes('CODEX_FAIL')) await done('failed', { message: '模型不可用' })
     if (prompt.includes('image_gen') && !prompt.includes('NO_IMAGE')) {
       const dir = join(process.env.CODEX_HOME, 'generated_images', thread)
       mkdirSync(dir, { recursive: true })
@@ -92,7 +93,7 @@ if (process.argv[2] === 'app-server') {
       say({ method: 'item/started', params: { item: change } })
       say({ id: 98, method: 'item/fileChange/requestApproval', params: { itemId: change.id, threadId: thread, turnId: 't1', startedAtMs: 0 } })
     } else if (prompt.includes('ELICIT')) say({ id: 99, method: 'mcpServer/elicitation/request', params: {} })
-    else done('completed')
+    else await done('completed')
   }
   await new Promise(() => {})
 }

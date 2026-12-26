@@ -192,6 +192,8 @@ test('会议：总结后可以同时单独追问几家，接各自的会话，�
 
 const node = (id, extra) => ({ id, title: id, prompt: `做${id}`, provider: 'claude', x: 0, y: 0, ...extra })
 const flow = (nodes, ...edges) => ({ name: '测试', nodes, edges: edges.map(([from, to]) => ({ from, to })) })
+// 每个任务各开一个对话（用户或监工特意分开的）
+const solo = f => ({ ...f, agents: f.nodes.map(n => ({ id: `ai-${n.id}`, provider: n.provider, model: n.model, effort: n.effort, x: 0, y: 0, split: 'parallel' })), nodes: f.nodes.map(n => ({ ...n, agent: `ai-${n.id}` })) })
 let n = 0
 async function runFlow(conv, f, text = '') {
   const id = `t${n++}`
@@ -227,7 +229,9 @@ test('流水线：分叉同时跑，汇合要等全部完成并拿到各家结�
   assert.ok(l.startedAt >= a.endedAt && r.startedAt >= a.endedAt)
   assert.ok(l.startedAt < r.endedAt && r.startedAt < l.endedAt, '左右应该重叠')
   assert.ok(z.startedAt >= Math.max(l.endedAt, r.endedAt))
-  assert.match(z.text, /来自="左"[\s\S]*来自="右"/); assert.match(z.text, /整体需求：\n总需求/)
+  // 左是 GPT 做的，结果要贴过来；右是同一个 Claude 对话里做的，不用再贴；整体需求这个对话里说过了
+  assert.match(z.text, /对话里已经有的结果：「右」[\s\S]*来自="左"/); assert.doesNotMatch(z.text.split('来自="左"')[0], /整体需求：/); assert.doesNotMatch(z.text, /来自="右"/)
+  assert.match(a.text, /整体需求：\n总需求/); assert.match(l.text, /整体需求：\n总需求/)
 })
 
 test('流水线：一个失败不影响别的分支，重试只补没完成的', async () => {
@@ -243,17 +247,17 @@ test('流水线：一个失败不影响别的分支，重试只补没完成的',
 
 test('流水线：回头改前面的任务，后面的会重做', async () => {
   const c = fresh()
-  const t = await runFlow(c, flow([node('甲'), node('乙'), node('无关')], ['甲', '乙']))
+  const t = await runFlow(c, flow([node('甲'), node('乙', { provider: 'codex' }), node('无关')], ['甲', '乙']))
   const untouched = step(t, '无关').endedAt
   await act(c, t.id, { type: 'revise', step: '甲', feedback: '短一点' }); await idle(c)
   assert.equal(t.status, 'done')
-  assert.match(step(t, '乙').text, /短一点/)
+  assert.match(step(t, '乙').text, /app-server resume[\s\S]*请重新做「乙」[\s\S]*旧版本作废[\s\S]*短一点/)
   assert.equal(step(t, '乙').history.length, 1); assert.equal(step(t, '无关').endedAt, untouched)
 })
 
 test('流水线：另一条分支还在跑时可以确认；停止后能接着跑', async () => {
   const c = fresh()
-  await saveFlow('slow', flow([node('快', { confirm: true }), node('快后'), node('慢', { prompt: 'SLOW' })], ['快', '快后']))
+  await saveFlow('slow', solo(flow([node('快', { confirm: true }), node('快后'), node('慢', { prompt: 'SLOW' })], ['快', '快后'])))
   const t = await send(c, { mode: 'pipeline', pipeline: 'slow', text: '' })
   const until = async f => { for (let i = 0; i < 200 && !f(); i++) await new Promise(r => setTimeout(r, 20)); assert.ok(f()) }
   await until(() => step(t, '快').status === 'waiting')
@@ -273,6 +277,17 @@ test('流水线：没出图算失败，修改意见在重试时还在', async ()
   assert.match(step(t, '图').error, /没有生成图片/)
   await act(c, t.id, { type: 'revise', step: '图', feedback: 'CODEX_FAIL 意见' }); await idle(c)
   assert.equal(step(t, '图').feedback, 'CODEX_FAIL 意见')
+})
+
+test('流水线：改图时没画出新的，留着上一张等用户决定，后面的不往下走', async () => {
+  const c = fresh()
+  const t = await runFlow(c, flow([node('图', { provider: 'codex', image: true }), node('页')], ['图', '页']))
+  const [old] = step(t, '图').files
+  await act(c, t.id, { type: 'revise', step: '图', feedback: 'NO_IMAGE 改个名字' }); await idle(c)
+  assert.equal(step(t, '图').status, 'waiting'); assert.deepEqual(step(t, '图').files, [old])
+  assert.match(step(t, '图').text, /没有画出新图/); assert.equal(step(t, '页').status, 'pending')
+  await act(c, t.id, { type: 'approve', step: '图' }); await idle(c)
+  assert.equal(t.status, 'done')
 })
 
 test('流水线：没画新图，但交来的是电脑上已有的图，也收进结果', async () => {
@@ -347,7 +362,7 @@ test('监工改流程：梳理完就把卡片摆到画布上连好线，开始�
   const saved = await getFlow(t.flowId)
   assert.deepEqual(saved.nodes.map(n => n.id), ['图', '稿', 'web']); assert.equal(saved.nodes[0].prompt, '图，写得更清楚')
   assert.deepEqual(saved.edges, [{ from: '图', to: '稿' }, { from: '稿', to: 'web' }])
-  assert.ok(saved.nodes[2].x > saved.nodes[1].x, '新任务摆在后面')
+  assert.equal(saved.agents.length, 1, '同一家的任务都在一条队列里'); assert.ok(saved.nodes.every(n => n.agent === saved.agents[0].id))
   // 用户自己在画布上又改了：开始时按画布上的样子
   await saveFlow(t.flowId, { ...saved, nodes: saved.nodes.map(n => n.id === 'web' ? { ...n, title: '做成 HTML 页面' } : n) })
   await act(c, t.id, { type: 'approve' }); await idle(c)
@@ -391,7 +406,7 @@ test('监工改流程：给的流程用不了就不改，告诉用户原因', as
 test('监工权限：自动批准就直接按新流程开始；每步等我就检查完停下来', async () => {
   const c = fresh()
   const t = await runFlow(c, { ...flow([node('图'), node('稿')], ['图', '稿']), supervisor: 'claude', approval: 'auto' }, 'ADDSTEP NOQ')
-  await idle(c)
+  await waitFor(() => t.status === 'done')
   assert.equal(t.status, 'done'); assert.equal(t.phase, 'run'); assert.deepEqual(t.steps.map(s => s.id), ['图', '稿', 'web'])
   // 有问题要问的，自动批准也先等用户回答
   const asks = await runFlow(fresh(), { ...flow([node('图')]), supervisor: 'claude', approval: 'auto' }, 'ADDSTEP')
@@ -444,7 +459,7 @@ test('Chrome：每次操作都先问，同意才放行；别的越权请求直�
 
 test('Chrome：同时只给一个任务用；等待同意时可以停止', async () => {
   const c = fresh()
-  await saveFlow('chrome', flow([node('a', { browser: true }), node('b', { browser: true })]))
+  await saveFlow('chrome', solo(flow([node('a', { browser: true }), node('b', { browser: true })])))
   const t = await send(c, { mode: 'pipeline', pipeline: 'chrome', text: '' })
   await waitFor(() => t.steps.some(s => s.asks?.length))
   await new Promise(r => setTimeout(r, 150))
@@ -980,7 +995,7 @@ test('Codex 最近：主持检查和总结用临时会话，会议专家和之�
 test('Codex 最近：并行任务只保留一个主会话，后台改图恢复同一个 ID 并再次归档', async () => {
   await traceThreads(async events => {
     const c = fresh()
-    const t = await runFlow(c, flow(['甲', '乙'].map(id => node(id, { provider: 'codex', image: true, check: 'me' }))))
+    const t = await runFlow(c, solo(flow(['甲', '乙'].map(id => node(id, { provider: 'codex', image: true, check: 'me' })))))
     assert.equal(t.status, 'waiting')
     const [id] = c.recent.codex.background
     assert.ok(id && id !== c.recent.codex.primary)
@@ -1114,4 +1129,111 @@ test('Antigravity：工具没得到允许、回答是空的，自动接着答一
   const a = await ask(fresh(), { mode: 'single', provider: 'antigravity', text: 'AGY_EMPTY_ALWAYS' })
   assert.equal(a.answers[0].status, 'error')
   assert.match(a.answers[0].error, /没有给出回答/)
+})
+
+// ---------- 队列：一个 AI 一个对话 ----------
+
+test('队列：同一个 AI 的任务共用一个对话，一个一个做；不同的 AI 同时做', async () => {
+  const t = await runFlow(fresh(), flow([node('一', { provider: 'codex' }), node('二', { provider: 'codex' }), node('三', { provider: 'codex' }), node('别家')]), '总需求')
+  assert.equal(t.status, 'done'); assert.equal(t.agents.length, 2)
+  const [a, b, c, other] = ['一', '二', '三', '别家'].map(id => step(t, id))
+  assert.ok(b.startedAt >= a.endedAt && c.startedAt >= b.endedAt, '同一条队列不能同时做')
+  assert.ok(other.startedAt < a.endedAt, '另一家不用等')
+  assert.equal(new Set([a, b, c].map(s => s.sessionId)).size, 1)
+  assert.match(a.text, /app-server start/); assert.match(b.text, /app-server resume[\s\S]*接着做下一个任务：「二」/)
+  assert.doesNotMatch(b.text, /总需求|可能和你同时在做.*「一」/); assert.match(b.text, /可能和你同时在做.*「别家」/)
+})
+
+test('队列：轮到的还在等别人，先做下一个能做的', async () => {
+  const c = fresh()
+  const t = await runFlow(c, flow([node('图', { provider: 'codex', check: 'me' }), node('稿'), node('邮件')], ['图', '稿']))
+  assert.equal(t.status, 'waiting')
+  assert.deepEqual(['图', '稿', '邮件'].map(id => step(t, id).status), ['waiting', 'pending', 'done'])
+  await act(c, t.id, { type: 'approve', step: '图' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.match(step(t, '稿').text, /--resume claude-session[\s\S]*来自="图"/)
+})
+
+test('队列：回头改前面的任务，说清楚改哪一个；受影响的在原对话里重做', async () => {
+  const c = fresh()
+  const t = await runFlow(c, flow([node('甲', { provider: 'codex' }), node('乙', { provider: 'codex' }), node('丙', { provider: 'codex' })], ['甲', '乙']))
+  const id = step(t, '甲').sessionId
+  await act(c, t.id, { type: 'revise', step: '甲', feedback: '短一点' }); await idle(c)
+  assert.match(step(t, '甲').text, /app-server resume[\s\S]*回到你前面做的任务「甲」[\s\S]*短一点/)
+  assert.match(step(t, '乙').text, /请重新做「乙」[\s\S]*已经有的结果：「甲」/)
+  assert.equal(step(t, '丙').history, undefined); assert.ok(t.steps.every(s => s.sessionId === id))
+  // 刚做完的接着改，不用绕
+  await act(c, t.id, { type: 'revise', step: '乙', feedback: '再长一点' }); await idle(c)
+  assert.match(step(t, '乙').text, /刚才的结果需要修改/)
+})
+
+test('队列：接着画第二张是新图；返工才在原图上改，隔了别的任务就把原图带上', async () => {
+  const c = fresh(), pic = id => node(id, { provider: 'codex', image: true })
+  const t = await runFlow(c, flow([pic('海报'), pic('图标')]))
+  const [a, b] = [step(t, '海报'), step(t, '图标')], first = a.files[0]
+  assert.equal(a.sessionId, b.sessionId); assert.deepEqual([a.files.length, b.files.length], [1, 1]); assert.notEqual(a.files[0], b.files[0])
+  assert.doesNotMatch(b.text, /在上一张图的基础上改/)
+  await act(c, t.id, { type: 'revise', step: '海报', feedback: '换蓝色' }); await idle(c)
+  assert.match(a.text, /在上一张图的基础上改/); assert.match(a.text, /要改的是附图这一张/); assert.ok(a.text.includes(first))
+})
+
+test('队列：对话放不下了就换新的，交代做过什么', async () => {
+  const c = fresh()
+  const t = await runFlow(c, flow([node('前'), node('后', { prompt: 'FULL 接着做' })]), '总需求')
+  assert.equal(t.status, 'done')
+  assert.doesNotMatch(step(t, '后').text, /--resume/); assert.match(step(t, '后').text, /做过的 名称="前"[\s\S]*整体需求：\n总需求/)
+  assert.ok(step(t, '后').trace.some(x => x.text.includes('换到新对话')))
+})
+
+test('队列：跑着的时候也能加任务，排在最后，画布上也有', async () => {
+  const c = fresh()
+  await saveFlow('add', flow([node('一', { check: 'me' }), node('图', { provider: 'codex' })]))
+  const t = await ask(c, { mode: 'pipeline', pipeline: 'add', text: '' })
+  const agent = step(t, '一').def.agent
+  await act(c, t.id, { type: 'enqueue', agent, text: '再写一封邮件\n语气轻松' }); await idle(c)
+  const added = t.steps.at(-1)
+  assert.equal(added.title, '再写一封邮件'); assert.equal(added.status, 'pending', '排在等确认的后面')
+  await act(c, t.id, { type: 'approve', step: '一' }); await idle(c)
+  assert.equal(added.status, 'done'); assert.match(added.text, /--resume[\s\S]*语气轻松/)
+  const saved = await getFlow('add')
+  assert.equal(saved.nodes.at(-1).id, added.id); assert.equal(saved.nodes.at(-1).agent, agent); assert.ok(t.canvasAt)
+  await assert.rejects(act(c, t.id, { type: 'enqueue', agent: 'nope', text: 'x' }), /没有这个 AI/)
+  await assert.rejects(act(c, t.id, { type: 'enqueue', agent, text: ' ' }), /写一下要做什么/)
+})
+
+test('队列：重新开始一轮，每个 AI 都是新对话', async () => {
+  const c = fresh()
+  await runFlow(c, flow([node('一'), node('二')]))
+  const t = await ask(c, { mode: 'pipeline', pipeline: `t${n - 1}`, text: '' })
+  assert.doesNotMatch(step(t, '一').text, /--resume/); assert.match(step(t, '二').text, /--resume/)
+})
+
+test('旧流程：同一家、同模型、同强度的任务归到一条队列，按原来的位置排先后', () => {
+  const f = normalize({ name: '旧', edges: [{ from: 'b', to: 'c' }], nodes: [node('c', { x: 800 }), node('a', { provider: 'codex' }), node('b', { x: 400 }), node('d', { x: 900, effort: 'high' }), node('e', { x: 950, provider: null }), node('f', { x: 960, provider: null })] })
+  assert.deepEqual(f.nodes.map(n => n.id), ['a', 'b', 'c', 'd', 'e', 'f'])
+  assert.deepEqual(f.agents.map(a => [a.provider, f.nodes.filter(n => n.agent === a.id).map(n => n.id).join()]), [['codex', 'a'], ['claude', 'b,c'], ['claude', 'd'], [null, 'e'], [null, 'f']])
+  assert.deepEqual(normalize(f), f, '再存一次不变')
+  assert.equal(normalize({ ...f, agents: f.agents.map(a => ({ ...a, provider: 'codex' })) }).nodes[1].provider, 'codex', '谁来做跟着 AI 走')
+})
+
+test('旧的运行记录：没有队列，照原来的方式返工；让监工改时接上最近的会话', async () => {
+  const c = fresh()
+  const t = await runFlow(c, { ...solo(flow([node('图'), node('稿')], ['图', '稿'])), supervisor: 'claude' })
+  await act(c, t.id, { type: 'approve' }); await idle(c)
+  delete t.agents
+  for (const s of t.steps) for (const k of ['agent', 'rev']) { delete s[k]; delete s.def[k] }
+  await act(c, t.id, { type: 'revise', step: '稿', feedback: '改改' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.match(step(t, '稿').text, /--resume claude-session[\s\S]*刚才的结果需要修改/)
+  await act(c, t.id, { type: 'followup', text: 'REDOLAST 再亮一点' }); await idle(c)
+  assert.equal(t.status, 'done'); assert.ok(t.agents.length); assert.match(step(t, '稿').text, /--resume claude-session/)
+})
+
+test('监工分任务：没说原因的第二个对话并回去；要独立审查的可以另开', async () => {
+  const one = await runFlow(fresh(), { ...flow([node('图')]), supervisor: 'claude' }, 'ADDSTEP MOREAI')
+  assert.equal(one.brief.plan.flow.agents.length, 1); assert.equal(one.brief.plan.agents.length, 1)
+  assert.ok(one.brief.plan.flow.nodes.every(x => x.agent === one.brief.plan.flow.agents[0].id))
+  const c = fresh()
+  const two = await runFlow(c, { ...flow([node('图')]), supervisor: 'claude' }, 'ADDSTEP REVIEWER')
+  assert.deepEqual(two.brief.plan.agents.map(a => a.why), [undefined, '检查的人不能是做的人'])
+  await act(c, two.id, { type: 'approve' }); await idle(c)
+  assert.equal(two.status, 'done'); assert.doesNotMatch(step(two, 'web').text, /--resume/); assert.match(step(two, 'web').text, /来自="图"/)
 })
